@@ -14,8 +14,9 @@ import warnings
 # Suppress external library deprecation and runtime warnings that corrupt curses TUI
 warnings.filterwarnings("ignore")
 
-from bookish_pkg.config import ASSIGNMENTS_FILE, DRAFTS_DIR, DEFAULT_GEMINI_MODEL
-from bookish_pkg.utils import sanitize_filename
+from bookish_pkg.config import DEFAULT_GEMINI_MODEL
+from bookish_pkg.tui.suspend import suspend_curses
+from bookish_pkg.tui.theme import Theme
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ DEFAULT_SYSTEM_INSTRUCTION = (
     "6. No sobreexpliques. Si algo es obvio en contexto, confía en que el lector lo entiende.\n"
     "7. Usa vocabulario apropiado para el nivel universitario, pero sin palabras rebuscadas que nadie usaría al hablar.\n"
     "8. Evita el uso de listas (viñetas/bullet points o listas numeradas) cuando redactes explicaciones, investigaciones o ensayos. Los humanos normalmente estructuran sus explicaciones usando párrafos fluidos y conectados. Usa listas únicamente si la asignación las pide de forma explícita o para enumerar elementos técnicos muy específicos (como pasos de un algoritmo o ejemplos de código).\n"
+    "9. ANÁLISIS MULTIMODAL DE ESQUEMAS Y CIRCUITOS: Si la asignación incluye imágenes, diagramas, esquemas eléctricos o capturas, analízalos visualmente antes de redactar. Identifica componentes, valores y conexiones, y usa esa información para resolver cálculos y explicar el funcionamiento sin inventar datos.\n"
 )
 
 
@@ -127,7 +129,6 @@ def open_prompt_editor(stdscr, item):
     Allows user to customize system instruction, task prompt, or additional info.
     Returns the edited text, or None if aborted (:cq).
     """
-    curses.endwin()
     editor = "nvim" if shutil.which("nvim") else (os.environ.get("EDITOR") or os.environ.get("VISUAL") or "vim")
     initial_content = build_default_prompt_buffer(item)
 
@@ -137,7 +138,8 @@ def open_prompt_editor(stdscr, item):
 
     result = None
     try:
-        proc = subprocess.run([editor, temp_path])
+        with suspend_curses(stdscr):
+            proc = subprocess.run([editor, temp_path])
         if proc.returncode == 0:
             with open(temp_path, "r", encoding="utf-8") as f:
                 result = f.read().strip()
@@ -147,7 +149,6 @@ def open_prompt_editor(stdscr, item):
         if os.path.exists(temp_path):
             os.remove(temp_path)
 
-    stdscr.refresh()
     return result
 
 
@@ -264,14 +265,12 @@ def _has_attachments(raw_description):
 
 
 def curses_prompt_assignment(stdscr, item, index, total):
-    try:
-        curses.start_color()
-        curses.use_default_colors()
-        curses.init_pair(1, curses.COLOR_WHITE, curses.COLOR_BLUE)
-        curses.init_pair(2, curses.COLOR_CYAN, -1)
-        curses.init_pair(3, curses.COLOR_GREEN, -1)
-    except Exception:
-        pass
+    """Legacy assignment card kept for backwards compatibility.
+
+    New code uses :class:`bookish_pkg.tui.screens.AssignmentDetailScreen`.
+    """
+    theme = Theme()
+    theme.init()
 
     title = item.get("title", "Sin Título")
     description = item.get("description", "").strip()
@@ -310,23 +309,23 @@ def curses_prompt_assignment(stdscr, item, index, total):
             prev_width = width
             
         header_text = f" Bookish TUI | Tarea {index} de {total} "
-        stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
+        stdscr.attron(theme.get("primary_bold"))
         stdscr.addstr(0, 0, header_text + " " * (width - len(header_text) - 1))
-        stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
+        stdscr.attroff(theme.get("primary_bold"))
         
-        stdscr.attron(curses.color_pair(2) | curses.A_BOLD)
+        stdscr.attron(theme.get("accent"))
         stdscr.addstr(2, 2, "Asignatura: ")
-        stdscr.attroff(curses.color_pair(2) | curses.A_BOLD)
+        stdscr.attroff(theme.get("accent"))
         stdscr.addstr(2, 14, f"{course_code} - {course_name}"[:width-16])
         
-        stdscr.attron(curses.color_pair(2) | curses.A_BOLD)
+        stdscr.attron(theme.get("accent"))
         stdscr.addstr(3, 2, "Tarea: ")
-        stdscr.attroff(curses.color_pair(2) | curses.A_BOLD)
+        stdscr.attroff(theme.get("accent"))
         stdscr.addstr(3, 14, title[:width-16])
         
-        stdscr.attron(curses.color_pair(2) | curses.A_BOLD)
+        stdscr.attron(theme.get("accent"))
         stdscr.addstr(4, 2, "Vencimiento: ")
-        stdscr.attroff(curses.color_pair(2) | curses.A_BOLD)
+        stdscr.attroff(theme.get("accent"))
         stdscr.addstr(4, 15, due_date[:width-17])
         
         stdscr.addstr(5, 2, "─" * (width - 4))
@@ -354,17 +353,17 @@ def curses_prompt_assignment(stdscr, item, index, total):
         
         action_y = height - 1
         stdscr.addstr(action_y, 2, "[")
-        stdscr.addstr("Y", curses.color_pair(3) | curses.A_BOLD)
+        stdscr.addstr("Y", theme.get("success"))
         stdscr.addstr("] Borrador IA  [")
-        stdscr.addstr("P", curses.color_pair(3) | curses.A_BOLD)
+        stdscr.addstr("P", theme.get("success"))
         stdscr.addstr("] Presentación  [")
-        stdscr.addstr("H", curses.color_pair(3) | curses.A_BOLD)
+        stdscr.addstr("H", theme.get("success"))
         stdscr.addstr("] Handoff  [")
-        stdscr.addstr("U", curses.color_pair(3) | curses.A_BOLD)
+        stdscr.addstr("U", theme.get("success"))
         stdscr.addstr("] Subir  [")
-        stdscr.addstr("N", curses.color_pair(3) | curses.A_BOLD)
+        stdscr.addstr("N", theme.get("success"))
         stdscr.addstr("] Omitir  [")
-        stdscr.addstr("Q", curses.color_pair(3) | curses.A_BOLD)
+        stdscr.addstr("Q", theme.get("success"))
         stdscr.addstr("] Salir")
         
         stdscr.refresh()
@@ -384,7 +383,6 @@ def curses_prompt_assignment(stdscr, item, index, total):
             scroll_pos = min(max_scroll, scroll_pos + desc_height)
         elif ch == 15 and has_attachments:
             # Ctrl+O: open extracted attachment text in nvim (read-only)
-            curses.endwin()
             combined = ""
             for fname, text in attachment_blocks:
                 combined += f"{'=' * 60}\n  Adjunto: {fname}\n{'=' * 60}\n\n{text}\n\n"
@@ -395,15 +393,15 @@ def curses_prompt_assignment(stdscr, item, index, total):
                 tf.write(combined)
                 tmp_path = tf.name
             try:
-                subprocess.run(["nvim", "-R", tmp_path])
-            except FileNotFoundError:
-                # Fallback to vim or $EDITOR if nvim is not installed
-                editor = os.environ.get("EDITOR") or os.environ.get("VISUAL") or "vim"
-                subprocess.run([editor, "-R", tmp_path])
+                with suspend_curses(stdscr):
+                    try:
+                        subprocess.run(["nvim", "-R", tmp_path])
+                    except FileNotFoundError:
+                        editor = os.environ.get("EDITOR") or os.environ.get("VISUAL") or "vim"
+                        subprocess.run([editor, "-R", tmp_path])
             finally:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
-            stdscr.refresh()
             # Return to TUI loop -- no action taken
         elif ch in [ord('y'), ord('Y'), 10, 13]:
             custom_prompt = open_prompt_editor(stdscr, item)
@@ -420,9 +418,3 @@ def curses_prompt_assignment(stdscr, item, index, total):
             return "no", ""
         elif ch in [ord('q'), ord('Q')]:
             return "quit", ""
-
-
-def process_assignments():
-    # This function is NOT used in the new architecture -- pipeline.py handles orchestration
-    # Keep it for standalone/backward compat but it should work correctly
-    pass
