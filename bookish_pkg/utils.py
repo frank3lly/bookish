@@ -62,14 +62,9 @@ def open_draft_in_editor(file_path: str) -> bool:
     Returns True if the editor exited with code 0 (:x or :wq).
     Returns False if aborted (:cq or error).
     """
-    try:
-        import curses
-        curses.endwin()
-    except Exception:
-        pass
-
     import tempfile
     from bookish_pkg.docs import generate_nvim_docs_script
+    from bookish_pkg.tui.suspend import suspend_curses
 
     temp_lua_path = None
     editor = "nvim" if shutil.which("nvim") else (os.environ.get("EDITOR") or os.environ.get("VISUAL") or "vim")
@@ -86,12 +81,14 @@ def open_draft_in_editor(file_path: str) -> bool:
                 log.debug(f"Could not prepare Neovim docs script: {e}")
 
         cmd.append(file_path)
-        proc = subprocess.run(cmd)
+        with suspend_curses(None):
+            proc = subprocess.run(cmd)
         return proc.returncode == 0
     except FileNotFoundError:
         editor = os.environ.get("EDITOR") or os.environ.get("VISUAL") or "vim"
         try:
-            proc = subprocess.run([editor, file_path])
+            with suspend_curses(None):
+                proc = subprocess.run([editor, file_path])
             return proc.returncode == 0
         except Exception as e:
             log.error(f"Error executing editor fallback '{editor}': {e}")
@@ -412,6 +409,19 @@ def parse_moodle_due_date(date_str: str) -> datetime | None:
                 return datetime(year, month, day, hour, minute)
             except ValueError:
                 pass
+
+    # Optional fallback for formats not covered above. Guarded so arbitrary
+    # text without a year is not misparsed as a date.
+    if re.search(r"\d{4}", date_str):
+        try:
+            from dateutil import parser as dateutil_parser
+
+            parsed = dateutil_parser.parse(date_str, dayfirst=True, fuzzy=True)
+            if not re.search(r"\d{1,2}:\d{2}", date_str):
+                parsed = parsed.replace(hour=23, minute=59)
+            return parsed
+        except Exception:
+            pass
 
     return None
 
