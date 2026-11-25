@@ -1,16 +1,24 @@
 import re
 import os
-import json
+import datetime
+
 import time
 import shutil
 import zipfile
 import logging
 
 from bookish_pkg.config import (
-    STATE_FILE, DATA_DIR, ASSIGNMENTS_FILE, ATTACHMENTS_DIR, ATTACHMENTS_MEDIA_DIR,
-    BASE_URL, LOGIN_URL, CALENDAR_URL, MOODLE_SESSION_STORAGE_JS,
-    STUDENT_NAME, STUDENT_ENROLMENT
+    STATE_FILE, DATA_DIR, ASSIGNMENTS_FILE, ATTACHMENTS_DIR,
+    BASE_URL, LOGIN_URL, CALENDAR_MONTHS_AHEAD,
+    MOODLE_SESSION_STORAGE_JS,
+    STUDENT_NAME, STUDENT_ENROLMENT, SCRAPE_TIMEOUT, NAVIGATION_TIMEOUT,
+    UPLOAD_TIMEOUT, REQUEST_TIMEOUT, REQUEST_RETRIES, UI_TIMEOUT,
+    SUBMISSION_RECHECK_SECONDS,
 )
+from bookish_pkg.models import CacheCorruptedError, stable_assignment_id
+from bookish_pkg.moodle_selectors import MOODLE_SELECTORS, find_all, find_first
+from bookish_pkg.paths import attachment_media_dir
+from bookish_pkg.serializers import load_assignments, save_assignments
 from bookish_pkg.utils import sanitize_filename, is_assignment_overdue
 
 log = logging.getLogger(__name__)
@@ -401,27 +409,92 @@ def dismiss_overlays(page):
         try:
             btn = page.locator(selector)
             if btn.count() > 0 and btn.first.is_visible():
-                btn.first.click(timeout=1000)
+                btn.first.click(timeout=UI_TIMEOUT)
                 time.sleep(0.3)
         except (PlaywrightTimeoutError, PlaywrightError) as e:
             log.debug(f"Failed to click dismiss button '{selector}': {e}")
 
 
-def safe_goto(page, url, retries=2):
+def calendar_month_timestamp(offset: int = 0, now: datetime.datetime | None = None) -> int:
+    """Unix timestamp for the first day of the month ``offset`` months away."""
+    now = now or datetime.datetime.now()
+    absolute_month = now.year * 12 + (now.month - 1) + offset
+    year, month_index = divmod(absolute_month, 12)
+    # Noon avoids month-boundary issues when the server timezone differs.
+    return int(datetime.datetime(year, month_index + 1, 1, 12, 0).timestamp())
+
+
+def calendar_month_url(offset: int = 0, now: datetime.datetime | None = None) -> str:
+    """Return the Moodle monthly calendar URL for a relative month."""
+    return (
+        f"{BASE_URL}/calendar/view.php?view=month"
+        f"&time={calendar_month_timestamp(offset, now)}"
+    )
+
+
+def event_date_from_link(link) -> datetime.date | None:
+    """Read the day an event belongs to from the Moodle calendar DOM."""
+    try:
+        value = link.evaluate(
+            """(el) => {
+                let node = el;
+                while (node) {
+                    if (node.querySelector) {
+                        const day = node.querySelector(
+                            '[data-day][data-year][data-month]'
+                        );
+                        if (day) {
+                            return `${day.dataset.year}-${day.dataset.month}-${day.dataset.day}`;
+                        }
+                    }
+                    node = node.parentElement;
+                }
+                return null;
+            }"""
+        )
+    except Exception:
+        return None
+
+    if not value:
+        return None
+    try:
+        year, month, day = (int(part) for part in value.split("-"))
+        return datetime.date(year, month, day)
+    except (TypeError, ValueError):
+        return None
+
+
+def safe_goto(page, url, retries=None, wait_selector=None, check_session=False):
     """
     Navigates to a URL, waits for DOM ready, and dismisses any overlays.
-    Retries on transient network failures.
+    Retries on transient network failures. When ``wait_selector`` is given,
+    waits for that element instead of the slower ``networkidle`` state.
     """
     from playwright.sync_api import Error as PlaywrightError
+
+    retries = REQUEST_RETRIES if retries is None else retries
     for attempt in range(retries + 1):
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_load_state("networkidle", timeout=15000)
+            page.goto(url, wait_until="domcontentloaded", timeout=SCRAPE_TIMEOUT)
+            if check_session and is_session_expired_url(page.url):
+                raise RuntimeError(
+                    "Session has expired! Please run the login command again."
+                )
+            if wait_selector:
+                page.wait_for_selector(
+                    wait_selector,
+                    timeout=NAVIGATION_TIMEOUT,
+                )
+            else:
+                page.wait_for_load_state(
+                    "networkidle",
+                    timeout=NAVIGATION_TIMEOUT,
+                )
             dismiss_overlays(page)
             return
         except PlaywrightError as e:
             if attempt < retries:
-                time.sleep(2)
+                time.sleep(2 * (attempt + 1))
             else:
                 raise RuntimeError(f"Failed to navigate to {url} after {retries} retries: {e}") from e
 
@@ -433,12 +506,15 @@ def is_session_expired_url(url: str) -> bool:
     """
     if not url:
         return True
+    from urllib.parse import urlparse
+
+    base_host = urlparse(BASE_URL).netloc.lower()
     u = url.lower()
     return (
         "login/index.php" in u
         or "login.microsoftonline.com" in u
         or "auth/oidc" in u
-        or ("login" in u and "moodle.uce.edu.do" not in u)
+        or ("login" in u and base_host not in u)
     )
 
 
@@ -462,30 +538,54 @@ def login_and_save_session(username: str, password: str):
 
                 if "login.microsoftonline.com" in page.url.lower():
                     # Microsoft 365 OIDC SSO Flow
-                    page.fill('input[type="email"], input[name="loginfmt"]', username)
-                    page.click('input[type="submit"], button[type="submit"], #idSIButton9')
-                    page.wait_for_selector('input[type="password"], input[name="passwd"]', timeout=15000)
-                    page.fill('input[type="password"], input[name="passwd"]', password)
-                    page.click('input[type="submit"], button[type="submit"], #idSIButton9')
+                    email_field = find_first(page, "login_email")
+                    if email_field is None:
+                        raise RuntimeError("Microsoft SSO: email field not found.")
+                    email_field.fill(username)
+                    submit = find_first(page, "login_submit")
+                    if submit is not None:
+                        submit.click()
+                    page.wait_for_selector(
+                        'input[type="password"], input[name="passwd"]',
+                        timeout=NAVIGATION_TIMEOUT,
+                    )
+                    password_field = find_first(page, "login_password")
+                    if password_field is None:
+                        raise RuntimeError("Microsoft SSO: password field not found.")
+                    password_field.fill(password)
+                    submit = find_first(page, "login_submit")
+                    if submit is not None:
+                        submit.click()
 
                     # Handle 'Stay signed in?' prompt if it appears
                     try:
-                        page.wait_for_selector('#idSIButton9, input[value="Yes"], input[value="Sí"]', timeout=4000)
+                        page.wait_for_selector(
+                            '#idSIButton9, input[value="Yes"], input[value="Sí"]',
+                            timeout=4000,
+                        )
                         page.click('#idSIButton9, input[value="Yes"], input[value="Sí"]')
                     except Exception:
                         pass
 
-                    page.wait_for_load_state("networkidle", timeout=30000)
+                    page.wait_for_load_state("networkidle", timeout=SCRAPE_TIMEOUT)
                     if is_session_expired_url(page.url):
                         raise RuntimeError(f"Login failed at Microsoft SSO: {page.url}")
                 else:
                     # Native Moodle login form
-                    page.fill("input#username", username)
-                    page.fill("input#password", password)
-                    page.click("#loginbtn")
+                    username_field = find_first(page, "native_username")
+                    password_field = find_first(page, "native_password")
+                    login_button = find_first(page, "native_login_button")
+                    if username_field is None or password_field is None or login_button is None:
+                        raise RuntimeError("Native Moodle login form not found.")
+                    username_field.fill(username)
+                    password_field.fill(password)
+                    login_button.click()
 
                     try:
-                        page.wait_for_url(lambda url: "login/index.php" not in url, timeout=15000)
+                        page.wait_for_url(
+                            lambda url: "login/index.php" not in url,
+                            timeout=NAVIGATION_TIMEOUT,
+                        )
                     except PlaywrightTimeoutError:
                         dismiss_overlays(page)
                         error_locator = page.locator(".alert-danger, .loginerrors, #loginerrormessage")
@@ -520,30 +620,31 @@ def get_assignment_details(page, assignment_url, fallback_title="Crea un titulo 
 
     # 1. Extract Title
     title = ""
-    for selector in ["h1", "h2"]:
-        locator = page.locator(selector)
-        if locator.count() > 0:
-            text = locator.first.inner_text().strip()
-            if text:
-                title = text
-                break
+    title_locator = find_first(page, "assignment_title")
+    if title_locator is not None:
+        text = title_locator.inner_text().strip()
+        if text:
+            title = text
     if not title:
         title = fallback_title
 
-    # 2. Extract course code from breadcrumbs
+    # 2. Extract course code and name from breadcrumbs
     course_code = ""
-    course_link = page.locator('ol.breadcrumb li.breadcrumb-item a[href*="course/view.php?id="]')
-    if course_link.count() > 0:
-        raw_course = course_link.first.inner_text().strip()
+    course_name = ""
+    course_link = find_first(page, "course_breadcrumb")
+    if course_link is not None:
+        raw_course = course_link.inner_text().strip()
         course_code = raw_course.split(".")[0].split()[0]
+        if "." in raw_course:
+            course_name = raw_course.split(".", 1)[1].strip()
 
     # 3. Extract due and open dates
     open_date = "Unknown Open Date"
     due_date = "Unknown Due Date"
 
-    dates_locator = page.locator(".activity-dates")
-    if dates_locator.count() > 0:
-        lines = dates_locator.first.inner_text().strip().split("\n")
+    dates_locator = find_first(page, "activity_dates")
+    if dates_locator is not None:
+        lines = dates_locator.inner_text().strip().split("\n")
         for line in lines:
             if "Apertura" in line:
                 open_date = line.split("Apertura:")[1].strip()
@@ -566,15 +667,13 @@ def get_assignment_details(page, assignment_url, fallback_title="Crea un titulo 
 
     # 4. Extract description/instructions text
     description = ""
-    for selector in ["#intro", ".activitydescription", ".no-overflow", ".generalbox"]:
-        desc_locator = page.locator(selector)
-        if desc_locator.count() > 0:
-            text = desc_locator.first.inner_text().strip()
-            if text:
-                description = text
-                break
+    desc_locator = find_first(page, "description")
+    if desc_locator is not None:
+        description = desc_locator.inner_text().strip()
 
-    task_media_dir = os.path.join(ATTACHMENTS_MEDIA_DIR, sanitize_filename(title))
+    task_media_dir = attachment_media_dir(
+        {"id": stable_assignment_id(assignment_url), "title": title}
+    )
     attached_images = []
 
     # 4.5 Extract & Download attached files
@@ -616,7 +715,7 @@ def get_assignment_details(page, assignment_url, fallback_title="Crea un titulo 
                 max_retries = 3
                 for attempt in range(max_retries):
                     try:
-                        res = page.context.request.get(href, timeout=30000)
+                        res = page.context.request.get(href, timeout=REQUEST_TIMEOUT)
                         if res.status == 200:
                             with open(attachment_file, "wb") as f:
                                 f.write(res.body())
@@ -721,9 +820,9 @@ def get_assignment_details(page, assignment_url, fallback_title="Crea un titulo 
 
     # 5. Check if already submitted or graded
     is_submitted = False
-    submission_status_loc = page.locator(".submissionstatussubmitted, .submissiongraded")
-    if submission_status_loc.count() > 0:
-        status_text = submission_status_loc.first.inner_text().strip().lower()
+    submission_status_loc = find_first(page, "submission_status")
+    if submission_status_loc is not None:
+        status_text = submission_status_loc.inner_text().strip().lower()
         if any(w in status_text for w in ["enviado", "calificado", "calificada", "submitted", "graded", "entregado"]):
             is_submitted = True
     if not is_submitted:
@@ -741,7 +840,16 @@ def get_assignment_details(page, assignment_url, fallback_title="Crea un titulo 
         except PlaywrightError as e:
             log.debug(f"Playwright error checking submission fallback: {e}")
 
-    return title, description, course_code, open_date, due_date, is_submitted, attached_images
+    return (
+        title,
+        description,
+        course_code,
+        course_name,
+        open_date,
+        due_date,
+        is_submitted,
+        attached_images,
+    )
 
 
 def check_assignment_is_submitted(context, url: str) -> bool:
@@ -750,7 +858,7 @@ def check_assignment_is_submitted(context, url: str) -> bool:
     Avoids full DOM rendering and runs in ~0.2s.
     """
     try:
-        res = context.request.get(url, timeout=10000)
+        res = context.request.get(url, timeout=REQUEST_TIMEOUT)
         if res.status == 200:
             html = res.text().lower()
             if (
@@ -797,50 +905,61 @@ def upload_assignment_submission(assignment_url: str, file_path: str) -> tuple[b
                     return False, "La tarea ya está enviada para calificar y no admite modificaciones."
 
                 # 1. Look for 'Agregar entrega' or 'Editar entrega'
-                sub_btn = page.locator('button:has-text("Agregar entrega"), input[value*="Agregar entrega"], button:has-text("Editar entrega"), input[value*="Editar entrega"]')
-                if sub_btn.count() == 0:
+                sub_btn = find_first(page, "upload_button")
+                if sub_btn is None:
                     return False, "No se encontró botón de entrega en Moodle (posiblemente fuera de plazo o cerrada)."
 
-                sub_btn.first.click()
-                page.wait_for_load_state("networkidle")
+                sub_btn.click()
+                page.wait_for_load_state("networkidle", timeout=NAVIGATION_TIMEOUT)
 
                 # 2. Open File Picker (.fp-btn-add)
-                btn_add = page.locator('.fp-btn-add a, .fp-btn-add button')
-                if btn_add.count() == 0:
+                btn_add = find_first(page, "file_picker_add")
+                if btn_add is None:
                     return False, "No se encontró el gestor de archivos (filemanager) en la página de entrega."
 
-                btn_add.first.click()
+                btn_add.click()
 
                 # 3. Wait for file input inside modal
-                page.wait_for_selector('input[name="repo_upload_file"], input[type="file"]', state="attached", timeout=15000)
-                file_input = page.locator('input[name="repo_upload_file"]').first
+                try:
+                    page.wait_for_selector(
+                        'input[name="repo_upload_file"], input[type="file"]',
+                        state="attached",
+                        timeout=UPLOAD_TIMEOUT,
+                    )
+                except Exception:
+                    pass
+                file_input = find_first(page, "file_input")
+                if file_input is None:
+                    return False, "No se encontró el campo para adjuntar el archivo."
                 file_input.set_input_files(file_path)
 
                 # 4. Click 'Subir este archivo'
-                upload_btn = page.locator('button.fp-upload-btn, button:has-text("Subir este archivo")')
-                upload_btn.first.click()
+                upload_btn = find_first(page, "upload_file_button")
+                if upload_btn is None:
+                    return False, "No se encontró el botón 'Subir este archivo'."
+                upload_btn.click()
 
                 # Handle possible overwrite dialogue
                 try:
-                    overwrite_btn = page.locator('.fp-dlg button:has-text("Sobrescribir"), button.fp-dlg-butoverwrite, button:has-text("Overwrite")')
-                    if overwrite_btn.is_visible(timeout=3000):
-                        overwrite_btn.first.click()
+                    overwrite_btn = find_first(page, "overwrite_button")
+                    if overwrite_btn is not None and overwrite_btn.is_visible(timeout=UI_TIMEOUT):
+                        overwrite_btn.click()
                 except Exception:
                     pass
 
                 # Wait for upload modal to close
                 try:
-                    page.wait_for_selector('.fp-upload-form', state="hidden", timeout=20000)
+                    page.wait_for_selector('.fp-upload-form', state="hidden", timeout=UPLOAD_TIMEOUT)
                 except Exception:
                     time.sleep(2)
 
                 # 5. Click 'Guardar cambios'
-                save_btn = page.locator('#id_submitbutton, input[value*="Guardar cambios"], button:has-text("Guardar cambios")')
-                if save_btn.count() == 0:
+                save_btn = find_first(page, "save_changes")
+                if save_btn is None:
                     return False, "No se encontró el botón 'Guardar cambios' tras adjuntar el archivo."
 
-                save_btn.first.click()
-                page.wait_for_load_state("networkidle")
+                save_btn.click()
+                page.wait_for_load_state("networkidle", timeout=NAVIGATION_TIMEOUT)
 
                 # Verify submission on result page
                 result_text = page.locator("body").inner_text()
@@ -877,13 +996,13 @@ def load_session_and_scrape(force_refresh: bool = False):
     cached_by_url = {}
     if os.path.exists(ASSIGNMENTS_FILE):
         try:
-            with open(ASSIGNMENTS_FILE, "r", encoding="utf-8") as f:
-                cached_list = json.load(f)
-                if isinstance(cached_list, list):
-                    for item in cached_list:
-                        u = item.get("url")
-                        if u:
-                            cached_by_url[u] = item
+            cached_list = load_assignments(ASSIGNMENTS_FILE)
+            for cached in cached_list:
+                item = cached.to_dict()
+                if item.get("url"):
+                    cached_by_url[item["url"]] = item
+        except CacheCorruptedError as e:
+            log.warning(f"Assignments cache is corrupted, rebuilding: {e}")
         except Exception as e:
             log.warning(f"Error reading existing assignments cache: {e}")
 
@@ -896,17 +1015,35 @@ def load_session_and_scrape(force_refresh: bool = False):
 
                 page.add_init_script(MOODLE_SESSION_STORAGE_JS)
 
-                safe_goto(page, CALENDAR_URL)
+                unique_assignments: dict[str, str] = {}
+                event_dates: dict[str, datetime.date] = {}
+                months_to_scan = max(0, CALENDAR_MONTHS_AHEAD) + 1
+                for offset in range(months_to_scan):
+                    safe_goto(
+                        page,
+                        calendar_month_url(offset),
+                        wait_selector="td[data-day-timestamp]",
+                        check_session=True,
+                    )
 
-                if is_session_expired_url(page.url):
-                    raise RuntimeError("Session has expired! Please run the login command again.")
+                    if is_session_expired_url(page.url):
+                        raise RuntimeError(
+                            "Session has expired! Please run the login command again."
+                        )
 
-                assignment_links = page.locator('a[href*="mod/assign/view.php?id="]').all()
+                    assignment_links = page.locator(
+                        'a[href*="mod/assign/view.php?id="]'
+                    ).all()
+                    log.debug(
+                        "Calendar month %s: %s assignment link(s)",
+                        offset,
+                        len(assignment_links),
+                    )
 
-                unique_assignments = {}
-                for link in assignment_links:
-                    href = link.get_attribute("href")
-                    if href:
+                    for link in assignment_links:
+                        href = link.get_attribute("href")
+                        if not href:
+                            continue
                         clean_href = href.split("#")[0]
 
                         eventname_locator = link.locator(".eventname")
@@ -915,16 +1052,37 @@ def load_session_and_scrape(force_refresh: bool = False):
                         else:
                             name = link.inner_text().strip()
 
-                        if clean_href not in unique_assignments or (name and not unique_assignments[clean_href]):
+                        event_day = event_date_from_link(link)
+                        if event_day is not None:
+                            event_dates[clean_href] = event_day
+
+                        if (
+                            clean_href not in unique_assignments
+                            or (name and not unique_assignments[clean_href])
+                        ):
                             unique_assignments[clean_href] = name
 
                 scraped_data = []
+                cache_data = dict(cached_by_url)
                 reused_count = 0
                 scraped_count = 0
+                today = datetime.date.today()
 
                 if unique_assignments:
+                    now_ts = time.time()
                     for url, name in unique_assignments.items():
                         cached_item = cached_by_url.get(url)
+                        event_day = event_dates.get(url)
+
+                        # Past calendar days are already overdue. Skipping them
+                        # here avoids opening an assignment page per old task.
+                        if event_day is not None and event_day < today:
+                            log.debug(
+                                "Skipping past calendar event without page load: %s",
+                                name,
+                            )
+                            continue
+
                         needs_scrape = force_refresh or (cached_item is None)
 
                         # If calendar title differs from cached title, teacher modified it
@@ -940,20 +1098,42 @@ def load_session_and_scrape(force_refresh: bool = False):
                                 needs_scrape = True
 
                         if not needs_scrape and cached_item:
-                            # Check if cached assignment has already expired
-                            if is_assignment_overdue(cached_item.get("due_date", "")):
-                                log.info(f"Omitiendo tarea vencida: {cached_item.get('title')} (venció {cached_item.get('due_date')})")
+                            if cached_item.get("is_submitted"):
+                                log.debug(
+                                    "Skipping already submitted task: %s",
+                                    cached_item.get("title"),
+                                )
                                 continue
 
-                            # Check if cached assignment has already been submitted or graded
-                            if check_assignment_is_submitted(context, url):
-                                log.info(f"Omitiendo tarea ya entregada/calificada: {cached_item.get('title')}")
+                            if is_assignment_overdue(cached_item.get("due_date", "")):
+                                log.info(
+                                    "Omitiendo tarea vencida: %s (venció %s)",
+                                    cached_item.get("title"),
+                                    cached_item.get("due_date"),
+                                )
                                 continue
+
+                            last_checked = float(
+                                cached_item.get("last_checked") or 0
+                            )
+                            if (
+                                now_ts - last_checked
+                                >= SUBMISSION_RECHECK_SECONDS
+                            ):
+                                if check_assignment_is_submitted(context, url):
+                                    cached_item["is_submitted"] = True
+                                    cached_item["last_checked"] = now_ts
+                                    cache_data[url] = cached_item
+                                    log.info(
+                                        "Omitiendo tarea ya entregada/calificada: %s",
+                                        cached_item.get("title"),
+                                    )
+                                    continue
+                                cached_item["last_checked"] = now_ts
 
                             if not cached_item.get("attached_images"):
-                                c_title = cached_item.get("title", "")
                                 c_desc = cached_item.get("description", "")
-                                c_media_dir = os.path.join(ATTACHMENTS_MEDIA_DIR, sanitize_filename(c_title))
+                                c_media_dir = attachment_media_dir(cached_item)
                                 c_images = []
                                 if os.path.exists(ATTACHMENTS_DIR):
                                     for fname in os.listdir(ATTACHMENTS_DIR):
@@ -973,18 +1153,55 @@ def load_session_and_scrape(force_refresh: bool = False):
                                                 c_images.append(os.path.abspath(dest))
                                 if c_images:
                                     seen_c = set()
-                                    cached_item["attached_images"] = [x for x in c_images if not (x in seen_c or seen_c.add(x))]
+                                    cached_item["attached_images"] = [
+                                        x for x in c_images
+                                        if not (x in seen_c or seen_c.add(x))
+                                    ]
                                 else:
                                     cached_item["attached_images"] = []
 
                             scraped_data.append(cached_item)
+                            cache_data[url] = cached_item
                             reused_count += 1
                             log.debug(f"Reusando de caché: {cached_item.get('title')}")
                         else:
                             try:
-                                title, description, course_code, open_date, due_date, is_submitted, attached_images = get_assignment_details(
+                                (
+                                    title,
+                                    description,
+                                    course_code,
+                                    course_name,
+                                    open_date,
+                                    due_date,
+                                    is_submitted,
+                                    attached_images,
+                                ) = get_assignment_details(
                                     page, url, fallback_title=name
                                 )
+
+                                student_name = cached_item.get("student_name", STUDENT_NAME) if cached_item else STUDENT_NAME
+                                student_enrolment = (
+                                    cached_item.get("student_enrolment") or cached_item.get("student_enrrolment") or STUDENT_ENROLMENT
+                                ) if cached_item else STUDENT_ENROLMENT
+
+                                new_item = {
+                                    "id": stable_assignment_id(url),
+                                    "title": title,
+                                    "url": url,
+                                    "course_code": course_code,
+                                    "course_name": course_name,
+                                    "open_date": open_date,
+                                    "due_date": due_date,
+                                    "description": description,
+                                    "student_name": student_name,
+                                    "student_enrolment": student_enrolment,
+                                    "scraped_at": now_ts,
+                                    "attached_images": attached_images,
+                                    "is_submitted": is_submitted,
+                                    "last_checked": now_ts,
+                                }
+                                cache_data[url] = new_item
+
                                 if is_submitted:
                                     log.info(f"Omitiendo tarea ya entregada/calificada: {title}")
                                     continue
@@ -993,42 +1210,39 @@ def load_session_and_scrape(force_refresh: bool = False):
                                     log.info(f"Omitiendo tarea vencida: {title} (venció {due_date})")
                                     continue
 
-                                student_name = cached_item.get("student_name", STUDENT_NAME) if cached_item else STUDENT_NAME
-                                student_enrolment = (
-                                    cached_item.get("student_enrolment") or cached_item.get("student_enrrolment") or STUDENT_ENROLMENT
-                                ) if cached_item else STUDENT_ENROLMENT
-
-                                new_item = {
-                                    "title": title,
-                                    "url": url,
-                                    "course_code": course_code,
-                                    "open_date": open_date,
-                                    "due_date": due_date,
-                                    "description": description,
-                                    "student_name": student_name,
-                                    "student_enrolment": student_enrolment,
-                                    "student_enrrolment": student_enrolment,
-                                    "scraped_at": time.time(),
-                                    "attached_images": attached_images,
-                                }
                                 scraped_data.append(new_item)
                                 scraped_count += 1
                                 log.info(f"Extraída de Moodle: {title}")
                             except PlaywrightError as e:
                                 log.warning(f"Error scraping assignment {url}: {e}")
-                                if cached_item and not is_assignment_overdue(cached_item.get("due_date", "")) and not check_assignment_is_submitted(context, url):
+                                if (
+                                    cached_item
+                                    and not cached_item.get("is_submitted")
+                                    and not is_assignment_overdue(cached_item.get("due_date", ""))
+                                ):
                                     scraped_data.append(cached_item)
+                                    cache_data[url] = cached_item
                                     reused_count += 1
                             except Exception as e:
                                 log.warning(f"Error scraping assignment {url}: {e}")
-                                if cached_item and not is_assignment_overdue(cached_item.get("due_date", "")) and not check_assignment_is_submitted(context, url):
+                                if (
+                                    cached_item
+                                    and not cached_item.get("is_submitted")
+                                    and not is_assignment_overdue(cached_item.get("due_date", ""))
+                                ):
                                     scraped_data.append(cached_item)
+                                    cache_data[url] = cached_item
                                     reused_count += 1
 
-                os.makedirs(DATA_DIR, exist_ok=True)
+                # Drop old overdue entries so the cache stays small.
+                cache_data = {
+                    url: item
+                    for url, item in cache_data.items()
+                    if not is_assignment_overdue(item.get("due_date", ""))
+                }
 
-                with open(ASSIGNMENTS_FILE, "w", encoding="utf-8") as f:
-                    json.dump(scraped_data, f, indent=2, ensure_ascii=False)
+                os.makedirs(DATA_DIR, exist_ok=True)
+                save_assignments(ASSIGNMENTS_FILE, cache_data.values())
 
                 return len(scraped_data), reused_count, scraped_count
 
