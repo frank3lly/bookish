@@ -4,21 +4,19 @@ import glob
 import re
 import logging
 
+from bookish_pkg.atomic_io import atomic_write_text
 from bookish_pkg.config import (
     DRAFTS_DIR,
     PDFS_DIR,
     PRESENTATIONS_DIR,
-    DEFAULT_OUTPUT_DIR,
-    PROJECT_ROOT,
     STUDENT_NAME,
     STUDENT_ENROLMENT,
 )
 from bookish_pkg.utils import (
-    sanitize_filename,
-    open_file_async,
     build_cover_page_html,
-    image_data_uri,
-    inline_images
+    inline_images,
+    open_file_async,
+    sanitize_filename,
 )
 
 log = logging.getLogger(__name__)
@@ -490,7 +488,13 @@ def convert_md_to_pdf(target=None, output_dest=None):
         md_files = glob.glob(os.path.join(target_dir, "*.md"))
     elif os.path.isfile(target):
         target_file = os.path.abspath(target)
-        default_out_dir = os.path.abspath(output_dest) if output_dest else PDFS_DIR
+        default_out_dir = PDFS_DIR
+        if output_dest:
+            destination = os.path.abspath(output_dest)
+            if destination.lower().endswith(".pdf"):
+                default_out_dir = os.path.dirname(destination)
+            else:
+                default_out_dir = destination
         os.makedirs(default_out_dir, exist_ok=True)
         md_files = [target_file]
     else:
@@ -502,8 +506,10 @@ def convert_md_to_pdf(target=None, output_dest=None):
 
     log.info(f"Found {len(md_files)} file(s). Starting PDF conversion...")
 
+    failures: list[str] = []
+
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(headless=True)
         try:
             page = browser.new_page()
             
@@ -511,11 +517,17 @@ def convert_md_to_pdf(target=None, output_dest=None):
                 file_name = os.path.basename(md_path)
                 title_base = os.path.splitext(file_name)[0]
                 
-                if target is not None and os.path.isfile(target) and output_dest and not os.path.isdir(output_dest):
+                if (
+                    target is not None
+                    and os.path.isfile(target)
+                    and output_dest
+                    and os.path.abspath(output_dest).lower().endswith(".pdf")
+                ):
                     pdf_path = os.path.abspath(output_dest)
                 else:
                     pdf_path = os.path.join(default_out_dir, f"{title_base}.pdf")
-                
+
+                os.makedirs(os.path.dirname(pdf_path), exist_ok=True)
                 base_dir = os.path.dirname(os.path.abspath(md_path))
                 
                 try:
@@ -527,10 +539,9 @@ def convert_md_to_pdf(target=None, output_dest=None):
                     # Preprocess content to sanitize links and standardise formatting
                     md_content = preprocess_markdown(raw_content)
                     
-                    # Write the clean markdown back to the file to keep them in sync
+                    # Write the clean markdown back atomically to keep them in sync
                     if md_content != raw_content:
-                        with open(md_path, "w", encoding="utf-8") as f:
-                            f.write(md_content)
+                        atomic_write_text(md_path, md_content)
                     
                     # Convert markdown to html, enabling tables and code blocks
                     html_body = markdown.markdown(md_content, extensions=['fenced_code', 'tables'])
@@ -556,8 +567,14 @@ def convert_md_to_pdf(target=None, output_dest=None):
                     open_file_async(pdf_path)
                     
                 except Exception as e:
+                    failures.append(f"{file_name}: {e}")
                     log.error(f"✗ Error converting '{file_name}': {e}")
-                    
+
+            if failures:
+                raise RuntimeError(
+                    f"{len(failures)} PDF conversion(s) failed: "
+                    + "; ".join(failures[:3])
+                )
             log.info("PDF conversion completed successfully!")
         finally:
             try:
@@ -569,8 +586,8 @@ def convert_md_to_pdf(target=None, output_dest=None):
 def render_presentation_png(item, output_path=None):
     """
     Renders an assignment cover page / presentation sheet as a PNG image.
-    Output defaults to DEFAULT_OUTPUT_DIR (/mnt/c/Users/frank/Downloads/bookish).
-    'item' dict keys: title, course_code, student_name, student_enrrolment, due_date.
+    Output defaults to the configured output directory.
+    'item' dict keys: title, course_code, student_name, student_enrolment, due_date.
     Opens the PNG automatically after rendering.
     """
     from playwright.sync_api import sync_playwright
@@ -599,7 +616,7 @@ def render_presentation_png(item, output_path=None):
     full_html = inline_images(full_html)
 
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 816, "height": 1056})
             page.set_content(full_html)
@@ -618,4 +635,8 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     target_route = sys.argv[1] if len(sys.argv) > 1 else None
     output_route = sys.argv[2] if len(sys.argv) > 2 else None
-    convert_md_to_pdf(target=target_route, output_dest=output_route)
+    try:
+        convert_md_to_pdf(target=target_route, output_dest=output_route)
+    except Exception as exc:
+        print(f"Conversion failed: {exc}", file=sys.stderr)
+        sys.exit(1)

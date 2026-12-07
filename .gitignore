@@ -2,6 +2,11 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 dist/
 build/
 
@@ -13,10 +18,12 @@ env/
 # Sensitive data and Moodle session states
 state.json
 .env
+.env.*
 
 # Generated application data
 data/
 data/assignments.json
+*.pdf
 # data/drafts/*
 data/attachments/*
 data/agent_handoff/*
@@ -35,3 +42,6 @@ Thumbs.db
 
 # Old src/ directory (migrated to bookish_pkg/)
 src/__pycache__/
+
+# Internal specs and planning
+__specs__/

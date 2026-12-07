@@ -95,7 +95,11 @@ fi
 STUDENT_NAME="${BOOKISH_STUDENT_NAME:-$DEF_STUDENT_NAME}"
 STUDENT_ENROLMENT="${BOOKISH_STUDENT_ENROLMENT:-$DEF_STUDENT_ENROLMENT}"
 OUTPUT_DIR="${BOOKISH_OUTPUT_DIR:-$DEF_OUTPUT_DIR}"
+AI_PROVIDER="${BOOKISH_AI_PROVIDER:-gemini}"
 GEMINI_KEY="${GEMINI_API_KEY:-}"
+OPENCODE_KEY="${OPENCODE_API_KEY:-}"
+OPENCODE_MODEL="${BOOKISH_OPENCODE_MODEL:-deepseek-v4.1-flash}"
+OPENCODE_MULTIMODAL_MODEL="${BOOKISH_OPENCODE_MULTIMODAL_MODEL:-mimo-v2.6-flash}"
 MOODLE_USER="${BOOKISH_USERNAME:-}"
 MOODLE_PASS="${BOOKISH_PASS:-}"
 
@@ -117,20 +121,37 @@ if [ "$IS_INTERACTIVE" = true ]; then
     read -rp "3. Output Directory [$OUTPUT_DIR]: " INPUT_OUT
     OUTPUT_DIR="${INPUT_OUT:-$OUTPUT_DIR}"
 
-    if [ -n "$GEMINI_KEY" ]; then
-        READ_KEY_PROMPT="4. Gemini API Key [***** (configured)]: "
+    read -rp "4. AI Provider (opencode/gemini) [$AI_PROVIDER]: " INPUT_PROVIDER
+    AI_PROVIDER="${INPUT_PROVIDER:-$AI_PROVIDER}"
+    case "$AI_PROVIDER" in
+        opencode|gemini) ;;
+        *) AI_PROVIDER="gemini" ;;
+    esac
+
+    if [ -n "$OPENCODE_KEY" ]; then
+        READ_OPENCODE_PROMPT="5. OpenCode Go API Key [***** (configured)]: "
     else
-        READ_KEY_PROMPT="4. Gemini API Key (optional): "
+        READ_OPENCODE_PROMPT="5. OpenCode Go API Key (optional): "
     fi
-    read -rp "$READ_KEY_PROMPT" INPUT_GEMINI
+    read -rp "$READ_OPENCODE_PROMPT" INPUT_OPENCODE
+    if [ -n "$INPUT_OPENCODE" ]; then
+        OPENCODE_KEY="$INPUT_OPENCODE"
+    fi
+
+    if [ -n "$GEMINI_KEY" ]; then
+        READ_GEMINI_PROMPT="6. Gemini API Key [***** (configured, optional)]: "
+    else
+        READ_GEMINI_PROMPT="6. Gemini API Key (optional fallback): "
+    fi
+    read -rp "$READ_GEMINI_PROMPT" INPUT_GEMINI
     if [ -n "$INPUT_GEMINI" ]; then
         GEMINI_KEY="$INPUT_GEMINI"
     fi
 
     if [ -n "$MOODLE_USER" ]; then
-        READ_USER_PROMPT="5. Moodle Username [$MOODLE_USER]: "
+        READ_USER_PROMPT="7. Moodle Username [$MOODLE_USER]: "
     else
-        READ_USER_PROMPT="5. Moodle Username (optional): "
+        READ_USER_PROMPT="7. Moodle Username (optional): "
     fi
     read -rp "$READ_USER_PROMPT" INPUT_USER
     if [ -n "$INPUT_USER" ]; then
@@ -138,11 +159,11 @@ if [ "$IS_INTERACTIVE" = true ]; then
     fi
 
     if [ -n "$MOODLE_PASS" ]; then
-        echo -n "6. Moodle Password [***** (configured)]: "
+        echo -n "8. Moodle Password [***** (configured)]: "
         read -rs INPUT_PASS
         echo ""
     else
-        echo -n "6. Moodle Password (optional, hidden input): "
+        echo -n "8. Moodle Password (optional, hidden input): "
         read -rs INPUT_PASS
         echo ""
     fi
@@ -153,16 +174,30 @@ else
     echo -e "${BOLD}[Step 2/5] Running in Non-Interactive Mode (Using defaults / environment)...${RESET}"
 fi
 
-# Write updated variables to .env file
-cat <<EOF > "$ENV_FILE"
+# Write updated variables to .env, preserving unmanaged settings.
+ENV_TMP="${ENV_FILE}.tmp"
+if [ -f "$ENV_FILE" ]; then
+    cp "$ENV_FILE" "${ENV_FILE}.bak"
+    grep -vE '^(BOOKISH_STUDENT_NAME|BOOKISH_STUDENT_ENROLMENT|BOOKISH_OUTPUT_DIR|BOOKISH_AI_PROVIDER|BOOKISH_MULTIMODAL_PROVIDER|BOOKISH_OPENCODE_MODEL|BOOKISH_OPENCODE_MULTIMODAL_MODEL|OPENCODE_API_KEY|GEMINI_API_KEY|BOOKISH_USERNAME|BOOKISH_PASS)=' "$ENV_FILE" > "$ENV_TMP" || true
+else
+    : > "$ENV_TMP"
+fi
+
+cat >> "$ENV_TMP" <<EOF
 # Bookish Configuration File
 BOOKISH_STUDENT_NAME="$STUDENT_NAME"
 BOOKISH_STUDENT_ENROLMENT="$STUDENT_ENROLMENT"
 BOOKISH_OUTPUT_DIR="$OUTPUT_DIR"
+BOOKISH_AI_PROVIDER="$AI_PROVIDER"
+BOOKISH_MULTIMODAL_PROVIDER="$AI_PROVIDER"
+BOOKISH_OPENCODE_MODEL="$OPENCODE_MODEL"
+BOOKISH_OPENCODE_MULTIMODAL_MODEL="$OPENCODE_MULTIMODAL_MODEL"
+OPENCODE_API_KEY="$OPENCODE_KEY"
 GEMINI_API_KEY="$GEMINI_KEY"
 BOOKISH_USERNAME="$MOODLE_USER"
 BOOKISH_PASS="$MOODLE_PASS"
 EOF
+mv "$ENV_TMP" "$ENV_FILE"
 
 chmod 600 "$ENV_FILE"
 echo -e "  ✓ Configuration saved to: ${GREEN}$ENV_FILE${RESET}\n"
@@ -211,10 +246,16 @@ echo -e "\n${BOLD}${GREEN}=== Installation Successful ===${RESET}"
 echo -e "Configuration Summary:"
 echo -e "  - Student: ${CYAN}$STUDENT_NAME ($STUDENT_ENROLMENT)${RESET}"
 echo -e "  - Output Folder: ${CYAN}$OUTPUT_DIR${RESET}"
+echo -e "  - AI Provider: ${CYAN}$AI_PROVIDER${RESET}"
+if [ "$AI_PROVIDER" = "opencode" ]; then
+    if [ -n "$OPENCODE_KEY" ]; then
+        echo -e "  - OpenCode Go API Key: ${GREEN}Configured${RESET}"
+    else
+        echo -e "  - OpenCode Go API Key: ${RED}Not set${RESET}"
+    fi
+fi
 if [ -n "$GEMINI_KEY" ]; then
-    echo -e "  - Gemini API Key: ${GREEN}Configured${RESET}"
-else
-    echo -e "  - Gemini API Key: ${YELLOW}Not set (can set in .env or environment)${RESET}"
+    echo -e "  - Gemini API Key: ${GREEN}Configured (optional fallback)${RESET}"
 fi
 if [ -n "$MOODLE_USER" ]; then
     echo -e "  - Moodle User: ${GREEN}$MOODLE_USER${RESET}"

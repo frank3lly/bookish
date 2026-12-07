@@ -5,12 +5,13 @@ Consolidates duplicated helpers (sanitize_filename, open_file_async,
 cover page HTML builder, image inlining) into a single module.
 """
 
-import os
-import sys
-import re
+import html
 import logging
+import os
+import re
 import shutil
 import subprocess
+import sys
 from datetime import datetime
 
 from bookish_pkg.config import PROJECT_ROOT
@@ -41,16 +42,17 @@ def open_file_async(file_path: str) -> None:
     Tries wslview -> xdg-open -> open in order.
     """
     for cmd in ("wslview", "xdg-open", "open"):
-        if shutil.which(cmd):
-            try:
-                subprocess.Popen(
-                    [cmd, file_path],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except OSError as e:
-                log.debug("Could not launch %s for %s: %s", cmd, file_path, e)
+        if not shutil.which(cmd):
+            continue
+        try:
+            subprocess.Popen(
+                [cmd, file_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             return
+        except OSError as e:
+            log.debug("Could not launch %s for %s: %s", cmd, file_path, e)
     log.debug("No file viewer found for %s", file_path)
 
 
@@ -62,14 +64,9 @@ def open_draft_in_editor(file_path: str) -> bool:
     Returns True if the editor exited with code 0 (:x or :wq).
     Returns False if aborted (:cq or error).
     """
-    try:
-        import curses
-        curses.endwin()
-    except Exception:
-        pass
-
     import tempfile
     from bookish_pkg.docs import generate_nvim_docs_script
+    from bookish_pkg.tui.suspend import suspend_curses
 
     temp_lua_path = None
     editor = "nvim" if shutil.which("nvim") else (os.environ.get("EDITOR") or os.environ.get("VISUAL") or "vim")
@@ -86,12 +83,14 @@ def open_draft_in_editor(file_path: str) -> bool:
                 log.debug(f"Could not prepare Neovim docs script: {e}")
 
         cmd.append(file_path)
-        proc = subprocess.run(cmd)
+        with suspend_curses(None):
+            proc = subprocess.run(cmd)
         return proc.returncode == 0
     except FileNotFoundError:
         editor = os.environ.get("EDITOR") or os.environ.get("VISUAL") or "vim"
         try:
-            proc = subprocess.run([editor, file_path])
+            with suspend_curses(None):
+                proc = subprocess.run([editor, file_path])
             return proc.returncode == 0
         except Exception as e:
             log.error(f"Error executing editor fallback '{editor}': {e}")
@@ -126,11 +125,11 @@ def build_cover_page_html(
         f'  <img src="logo.jpeg" alt="Universidad Central del Este" class="cover-logo" />\n'
         f'  <h2>Facultad de Ciencias e Ingenierías</h2>\n'
         f'  <h3>Escuela de Ingeniería de Software</h3>\n\n'
-        f'  <p><strong>Asignatura:</strong> {course_code}</p>\n'
-        f'  <p><strong>Asignación:</strong> {title}</p>\n'
-        f'  <p><strong>Estudiante:</strong> {student_name}</p>\n'
-        f'  <p><strong>Matrícula:</strong> {student_enrolment}</p>\n'
-        f'  <p><strong>Fecha Límite:</strong> {due_date}</p>\n'
+        f'  <p><strong>Asignatura:</strong> {html.escape(course_code)}</p>\n'
+        f'  <p><strong>Asignación:</strong> {html.escape(title)}</p>\n'
+        f'  <p><strong>Estudiante:</strong> {html.escape(student_name)}</p>\n'
+        f'  <p><strong>Matrícula:</strong> {html.escape(student_enrolment)}</p>\n'
+        f'  <p><strong>Fecha Límite:</strong> {html.escape(due_date)}</p>\n'
         f'</div>\n'
     )
 
@@ -179,11 +178,6 @@ def image_data_uri(src: str, base_dir: str | None = None) -> str:
 
     src = normalize_image_path(src)
 
-    # Build a cache key
-    cache_key = f"{base_dir or ''}::{src}"
-    if cache_key in _image_cache:
-        return _image_cache[cache_key]
-
     resolved = None
 
     # Special case: logo.jpeg -> institutional logo
@@ -208,6 +202,14 @@ def image_data_uri(src: str, base_dir: str | None = None) -> str:
         log.warning("Image not found: '%s'", src)
         return src
 
+    try:
+        stat = os.stat(resolved)
+        cache_key = f"{resolved}::{stat.st_mtime_ns}::{stat.st_size}"
+    except OSError:
+        cache_key = f"{resolved}::unknown"
+    if cache_key in _image_cache:
+        return _image_cache[cache_key]
+
     import base64
 
     ext = os.path.splitext(resolved)[1].lower()
@@ -218,6 +220,7 @@ def image_data_uri(src: str, base_dir: str | None = None) -> str:
         ".gif": "image/gif",
         ".svg": "image/svg+xml",
         ".webp": "image/webp",
+        ".bmp": "image/bmp",
     }
     mime = mime_map.get(ext, "image/png")
 
@@ -225,6 +228,8 @@ def image_data_uri(src: str, base_dir: str | None = None) -> str:
         with open(resolved, "rb") as img_file:
             b64_str = base64.b64encode(img_file.read()).decode("utf-8")
         uri = f"data:{mime};base64,{b64_str}"
+        if len(_image_cache) > 200:
+            _image_cache.clear()
         _image_cache[cache_key] = uri
         return uri
     except OSError as e:
@@ -412,6 +417,19 @@ def parse_moodle_due_date(date_str: str) -> datetime | None:
                 return datetime(year, month, day, hour, minute)
             except ValueError:
                 pass
+
+    # Optional fallback for formats not covered above. Guarded so arbitrary
+    # text without a year is not misparsed as a date.
+    if re.search(r"\d{4}", date_str):
+        try:
+            from dateutil import parser as dateutil_parser
+
+            parsed = dateutil_parser.parse(date_str, dayfirst=True, fuzzy=True)
+            if not re.search(r"\d{1,2}:\d{2}", date_str):
+                parsed = parsed.replace(hour=23, minute=59)
+            return parsed
+        except Exception:
+            pass
 
     return None
 

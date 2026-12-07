@@ -3,7 +3,6 @@ Technical cheat sheet and interactive documentation for the Bookish PDF Converte
 Provides quick reference accessible from both the CLI and Neovim floating window.
 """
 
-import os
 import json
 
 
@@ -101,7 +100,7 @@ O usando clases CSS directas en elementos:
 6. NORMALIZACIÓN DE RUTAS DE WINDOWS EN WSL
 --------------------------------------------------------------------------------
 Puedes pegar directamente rutas absolutas de Windows en tu Markdown:
-    ![Evidencia|center|w-50](C:\\Users\\frank\\Pictures\\foto.png)
+    ![Evidencia|center|w-50](C:\\Users\\TuUsuario\\Pictures\\foto.png)
 El convertidor traduce automáticamente C:\\ a /mnt/c/ sin errores.
 ================================================================================
 """
