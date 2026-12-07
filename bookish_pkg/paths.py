@@ -108,7 +108,7 @@ def find_assignment_pdf(assignment: Assignment | dict) -> str | None:
     safe_title = sanitize_filename(title).lower()
     candidates = [pdf_path(assignment)]
 
-    for search_dir in (DEFAULT_OUTPUT_DIR, PDFS_DIR):
+    for search_dir in dict.fromkeys((DEFAULT_OUTPUT_DIR, PDFS_DIR)):
         if not os.path.isdir(search_dir):
             continue
         direct = os.path.join(search_dir, f"{safe_title}.pdf")

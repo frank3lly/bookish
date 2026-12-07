@@ -13,7 +13,6 @@ from bookish_pkg.tui.calendar_logic import (
     assignment_course,
     assignment_title,
     clamp_day,
-    days_in_month,
     due_datetime_of,
     group_assignments_by_day,
     month_label,

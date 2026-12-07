@@ -21,8 +21,6 @@ def setup_logging(level: int = logging.DEBUG) -> logging.Logger:
     The function is idempotent: calling it more than once does not duplicate
     handlers.
     """
-    os.makedirs(LOGS_DIR, exist_ok=True)
-
     # Never let Python's "last resort" logger write to stderr while curses
     # owns the terminal.
     logging.lastResort = logging.NullHandler()
@@ -35,15 +33,20 @@ def setup_logging(level: int = logging.DEBUG) -> logging.Logger:
     if any(isinstance(h, logging.handlers.RotatingFileHandler) for h in logger.handlers):
         return logger
 
-    log_path = os.path.join(LOGS_DIR, "bookish.log")
-    handler = logging.handlers.RotatingFileHandler(
-        log_path,
-        maxBytes=5 * 1024 * 1024,
-        backupCount=3,
-        encoding="utf-8",
-    )
-    handler.setLevel(level)
-    handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
-    logger.addHandler(handler)
+    try:
+        os.makedirs(LOGS_DIR, exist_ok=True)
+        log_path = os.path.join(LOGS_DIR, "bookish.log")
+        handler = logging.handlers.RotatingFileHandler(
+            log_path,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setLevel(level)
+        handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+        logger.addHandler(handler)
+    except OSError:
+        # A read-only data directory must not prevent Bookish from starting.
+        logger.addHandler(logging.NullHandler())
 
     return logger

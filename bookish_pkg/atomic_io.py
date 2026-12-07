@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import stat
 import tempfile
 from typing import Any
 
@@ -19,6 +21,16 @@ def _ensure_parent(path: str) -> str:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     return parent
+
+
+def _preserve_mode(tmp_path: str, path: str) -> None:
+    """Keep the permissions of an existing destination file."""
+    if not os.path.exists(path):
+        return
+    try:
+        os.chmod(tmp_path, stat.S_IMODE(os.stat(path).st_mode))
+    except OSError:
+        pass
 
 
 def atomic_write_text(path: str, text: str, encoding: str = "utf-8") -> None:
@@ -32,6 +44,28 @@ def atomic_write_text(path: str, text: str, encoding: str = "utf-8") -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        _preserve_mode(tmp_path, path)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def atomic_write_bytes(path: str, data: bytes) -> None:
+    """Write binary ``data`` to ``path`` atomically."""
+    parent = _ensure_parent(path)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=parent, prefix=".bookish_tmp_", suffix=os.path.basename(path)
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _preserve_mode(tmp_path, path)
         os.replace(tmp_path, path)
     finally:
         if os.path.exists(tmp_path):
@@ -53,8 +87,7 @@ def backup_file(path: str, suffix: str = ".bak") -> bool:
         return False
     backup_path = path + suffix
     try:
-        with open(path, "rb") as src, open(backup_path, "wb") as dst:
-            dst.write(src.read())
+        shutil.copy2(path, backup_path)
         return True
     except OSError:
         return False

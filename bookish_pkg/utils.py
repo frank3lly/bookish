@@ -5,12 +5,13 @@ Consolidates duplicated helpers (sanitize_filename, open_file_async,
 cover page HTML builder, image inlining) into a single module.
 """
 
-import os
-import sys
-import re
+import html
 import logging
+import os
+import re
 import shutil
 import subprocess
+import sys
 from datetime import datetime
 
 from bookish_pkg.config import PROJECT_ROOT
@@ -41,16 +42,17 @@ def open_file_async(file_path: str) -> None:
     Tries wslview -> xdg-open -> open in order.
     """
     for cmd in ("wslview", "xdg-open", "open"):
-        if shutil.which(cmd):
-            try:
-                subprocess.Popen(
-                    [cmd, file_path],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except OSError as e:
-                log.debug("Could not launch %s for %s: %s", cmd, file_path, e)
+        if not shutil.which(cmd):
+            continue
+        try:
+            subprocess.Popen(
+                [cmd, file_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             return
+        except OSError as e:
+            log.debug("Could not launch %s for %s: %s", cmd, file_path, e)
     log.debug("No file viewer found for %s", file_path)
 
 
@@ -123,11 +125,11 @@ def build_cover_page_html(
         f'  <img src="logo.jpeg" alt="Universidad Central del Este" class="cover-logo" />\n'
         f'  <h2>Facultad de Ciencias e Ingenierías</h2>\n'
         f'  <h3>Escuela de Ingeniería de Software</h3>\n\n'
-        f'  <p><strong>Asignatura:</strong> {course_code}</p>\n'
-        f'  <p><strong>Asignación:</strong> {title}</p>\n'
-        f'  <p><strong>Estudiante:</strong> {student_name}</p>\n'
-        f'  <p><strong>Matrícula:</strong> {student_enrolment}</p>\n'
-        f'  <p><strong>Fecha Límite:</strong> {due_date}</p>\n'
+        f'  <p><strong>Asignatura:</strong> {html.escape(course_code)}</p>\n'
+        f'  <p><strong>Asignación:</strong> {html.escape(title)}</p>\n'
+        f'  <p><strong>Estudiante:</strong> {html.escape(student_name)}</p>\n'
+        f'  <p><strong>Matrícula:</strong> {html.escape(student_enrolment)}</p>\n'
+        f'  <p><strong>Fecha Límite:</strong> {html.escape(due_date)}</p>\n'
         f'</div>\n'
     )
 
@@ -176,11 +178,6 @@ def image_data_uri(src: str, base_dir: str | None = None) -> str:
 
     src = normalize_image_path(src)
 
-    # Build a cache key
-    cache_key = f"{base_dir or ''}::{src}"
-    if cache_key in _image_cache:
-        return _image_cache[cache_key]
-
     resolved = None
 
     # Special case: logo.jpeg -> institutional logo
@@ -205,6 +202,14 @@ def image_data_uri(src: str, base_dir: str | None = None) -> str:
         log.warning("Image not found: '%s'", src)
         return src
 
+    try:
+        stat = os.stat(resolved)
+        cache_key = f"{resolved}::{stat.st_mtime_ns}::{stat.st_size}"
+    except OSError:
+        cache_key = f"{resolved}::unknown"
+    if cache_key in _image_cache:
+        return _image_cache[cache_key]
+
     import base64
 
     ext = os.path.splitext(resolved)[1].lower()
@@ -215,6 +220,7 @@ def image_data_uri(src: str, base_dir: str | None = None) -> str:
         ".gif": "image/gif",
         ".svg": "image/svg+xml",
         ".webp": "image/webp",
+        ".bmp": "image/bmp",
     }
     mime = mime_map.get(ext, "image/png")
 
@@ -222,6 +228,8 @@ def image_data_uri(src: str, base_dir: str | None = None) -> str:
         with open(resolved, "rb") as img_file:
             b64_str = base64.b64encode(img_file.read()).decode("utf-8")
         uri = f"data:{mime};base64,{b64_str}"
+        if len(_image_cache) > 200:
+            _image_cache.clear()
         _image_cache[cache_key] = uri
         return uri
     except OSError as e:

@@ -113,8 +113,9 @@ Contenido en segunda página.
             with open(md_file, "w", encoding="utf-8") as f:
                 f.write(sample_md)
 
-            # Convert to PDF
-            convert_md_to_pdf(target=md_file, output_dest=pdf_file)
+            # Convert to PDF without launching an external viewer in tests
+            with mock.patch("bookish_pkg.converter.open_file_async"):
+                convert_md_to_pdf(target=md_file, output_dest=pdf_file)
             self.assertTrue(os.path.exists(pdf_file))
             self.assertGreater(os.path.getsize(pdf_file), 1000)
 

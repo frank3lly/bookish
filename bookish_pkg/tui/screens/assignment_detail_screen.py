@@ -377,6 +377,32 @@ class AssignmentDetailScreen(Screen):
         )
         finalize_draft(self.context, self.assignment, md_file)
 
+    def _start_upload(self) -> None:
+        if not self.assignment:
+            return
+        if find_assignment_pdf(self.assignment) is None:
+            self.app.set_status(
+                f"No hay PDF para '{assignment_title(self.assignment)}'.",
+                "warning",
+            )
+            return
+
+        assignment = self.assignment
+        self.app.push(
+            "loading",
+            title="Subiendo entrega",
+            message=f"Subiendo '{assignment_title(assignment)}' a Moodle...",
+            task=lambda: upload(self.context, assignment),
+            on_finished=self._finish_upload,
+        )
+
+    def _finish_upload(self, result, error) -> None:
+        if error is not None:
+            self.app.set_status(f"Error subiendo entrega: {error}", "error")
+            return
+        if result:
+            self._refresh_after_upload()
+
     # ------------------------------------------------------------------
     # Input
     # ------------------------------------------------------------------
@@ -415,8 +441,7 @@ class AssignmentDetailScreen(Screen):
         elif ch in (ord("H"), ord("A"), ord("O")):
             handoff(self.context, self.assignment)
         elif ch in (ord("u"), ord("U")):
-            if upload(self.context, self.assignment):
-                self._refresh_after_upload()
+            self._start_upload()
         elif ch in (ord("N"),):
             self._next_or_back()
         elif ch in (ord("q"), ord("Q")):

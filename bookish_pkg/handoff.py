@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 
+from bookish_pkg.atomic_io import atomic_write_text
 from bookish_pkg.config import (
     CONVERTER_FORMAT_FILE,
     PROJECT_ROOT,
@@ -133,8 +134,7 @@ def create_handoff_file(item) -> tuple[str, str]:
     )
 
     os.makedirs(os.path.dirname(handoff_path_value), exist_ok=True)
-    with open(handoff_path_value, "w", encoding="utf-8") as handle:
-        handle.write(handoff_content)
+    atomic_write_text(handoff_path_value, handoff_content)
 
     return handoff_path_value, output_draft
 

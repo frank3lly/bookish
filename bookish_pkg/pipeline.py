@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 import os
 import sys
-import time
 import warnings
 from contextlib import contextmanager
 
@@ -52,6 +51,15 @@ from bookish_pkg.tui.theme import Theme
 
 log = logging.getLogger(__name__)
 
+__all__ = [
+    "BookishLogger",
+    "create_handoff_file",
+    "handle_agent_handoff",
+    "launch_agent",
+    "main",
+    "run_bookish_pipeline",
+]
+
 
 class BookishLogger:
     """Splash/progress renderer used only during startup.
@@ -62,9 +70,6 @@ class BookishLogger:
 
     def __init__(self, stdscr):
         self.stdscr = stdscr
-        self.logs = []
-        self.had_error = False
-        self.show_splash = True
         self.progress_percent = 0
         self.progress_message = "Iniciando Bookish..."
         self.error_message = ""
@@ -80,11 +85,6 @@ class BookishLogger:
     def log(self, message, category="info"):
         if category == "warning":
             category = "warn"
-        timestamp = time.strftime("%H:%M:%S")
-        self.logs.append((timestamp, message, category))
-        # Keep the in-memory buffer bounded during long sessions.
-        if len(self.logs) > 2000:
-            self.logs = self.logs[-1000:]
 
         if category == "error":
             log.error(message)
@@ -102,7 +102,6 @@ class BookishLogger:
         if category == "warn":
             return
         if category == "error":
-            self.had_error = True
             self.error_message = message
         self.render_splash()
 
@@ -180,55 +179,6 @@ class BookishLogger:
 
         self.stdscr.refresh()
 
-    def render(self):
-        import curses
-
-        self.stdscr.erase()
-        height, width = self.stdscr.getmaxyx()
-        if height < 10 or width < 40:
-            self.stdscr.addstr(0, 0, "Terminal demasiado pequeña.", curses.A_REVERSE)
-            self.stdscr.refresh()
-            return
-        header = " Bookish TUI"
-        header_attr = self.theme.get("primary_bold")
-        self.stdscr.attron(header_attr)
-        self.stdscr.addstr(0, 0, header + " " * max(0, width - len(header) - 1))
-        self.stdscr.attroff(header_attr)
-        self.stdscr.addstr(2, 2, "Registro de Ejecución en Tiempo Real:", curses.A_BOLD)
-        self.stdscr.addstr(3, 2, "─" * max(10, width - 4))
-        max_visible_logs = max(1, height - 7)
-        visible_logs = self.logs[-max_visible_logs:]
-        for idx, (t, msg, cat) in enumerate(visible_logs):
-            y = 4 + idx
-            if y >= height - 2:
-                break
-            color_pair = self.theme.get("accent")
-            prefix = "[INFO]"
-            if cat == "success":
-                color_pair = self.theme.get("success")
-                prefix = "[  OK  ]"
-            elif cat == "warn":
-                color_pair = self.theme.get("warning")
-                prefix = "[ WARN ]"
-            elif cat == "error":
-                color_pair = self.theme.get("danger")
-                prefix = "[ERROR ]"
-            elif cat == "step":
-                color_pair = self.theme.get("primary_bold")
-                prefix = "[PASO ]"
-            self.stdscr.attron(color_pair)
-            self.stdscr.addstr(y, 2, f"{t} {prefix} ")
-            self.stdscr.attroff(color_pair)
-            max_text_w = max(10, width - 20)
-            self.stdscr.addstr(y, 18, msg[:max_text_w])
-        footer_y = height - 1
-        self.stdscr.addstr(
-            footer_y,
-            2,
-            "Procesando tareas universitarias... Espere por favor.",
-            self.theme.get("muted"),
-        )
-        self.stdscr.refresh()
 
 
 @contextmanager
@@ -315,7 +265,7 @@ def _sync_from_moodle(logger: BookishLogger, force_refresh: bool) -> None:
     )
     logger.set_progress(50, sync_desc)
     try:
-        total, reused, scraped = load_session_and_scrape(force_refresh=force_refresh)
+        _, reused, scraped = load_session_and_scrape(force_refresh=force_refresh)
         logger.set_progress(
             85,
             f"Scraping completado: {reused} en caché, {scraped} nuevas.",
@@ -325,7 +275,7 @@ def _sync_from_moodle(logger: BookishLogger, force_refresh: bool) -> None:
             logger.set_progress(60, "Sesión expirada. Re-autenticando en Moodle...")
             try:
                 login_and_save_session(username, password)
-                total, reused, scraped = load_session_and_scrape(
+                _, reused, scraped = load_session_and_scrape(
                     force_refresh=force_refresh
                 )
                 logger.set_progress(
@@ -339,7 +289,7 @@ def _sync_from_moodle(logger: BookishLogger, force_refresh: bool) -> None:
             logger.log(f"Advertencia en scraping: {exc}", "warn")
 
 
-def _load_cache_with_recovery(logger: BookishLogger, force_refresh: bool):
+def _load_cache_with_recovery(logger: BookishLogger):
     """Load the cache, rebuilding it once if it is corrupted."""
     try:
         return load_assignments(ASSIGNMENTS_FILE), None
@@ -373,10 +323,7 @@ def run_bookish_pipeline(stdscr, force_refresh: bool = False):
 
         logger.set_progress(100, "Abriendo calendario académico...")
 
-        assignments, cache_error = _load_cache_with_recovery(
-            logger,
-            force_refresh,
-        )
+        assignments, cache_error = _load_cache_with_recovery(logger)
         pending = _pending_assignments(assignments)
         logger.headless = True
 
@@ -428,10 +375,13 @@ def main():
             print("  --help, -h             Show this help and exit")
             print("")
             print("Environment variables:")
-            print("  BOOKISH_USERNAME      Moodle username for auto-login")
-            print("  BOOKISH_PASS          Moodle password for auto-login")
-            print("  GEMINI_API_KEY        Google Gemini API key for draft generation")
-            print("  BOOKISH_OUTPUT_DIR    Custom output directory")
+            print("  BOOKISH_USERNAME        Moodle username for auto-login")
+            print("  BOOKISH_PASS            Moodle password for auto-login")
+            print("  BOOKISH_AI_PROVIDER     AI provider: opencode or gemini")
+            print("  OPENCODE_API_KEY        OpenCode Go/Zen API key")
+            print("  BOOKISH_OPENCODE_MODEL  OpenCode text model")
+            print("  GEMINI_API_KEY          Optional Gemini fallback key")
+            print("  BOOKISH_OUTPUT_DIR      Custom output directory")
             return
         elif arg in ("--refresh", "-r", "--sync"):
             force_refresh = True

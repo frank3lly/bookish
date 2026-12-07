@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20WSL-orange.svg)]()
 
-> **Bookish** is an autonomous CLI/TUI pipeline for university assignment management on Moodle. It automates authentication, performs smart differential scraping, filters out submitted/graded/overdue tasks, extracts content from multi-format attachments (PDF, OCR images, DOCX, XLSX, YouTube transcripts), generates high-grade academic drafts via Google Gemini or external agents (`opencode` + `tmux`), compiles publications into standardized academic PDFs with cover pages, and submits assignments directly to Moodle.
+> **Bookish** is an autonomous CLI/TUI pipeline for university assignment management on Moodle. It automates authentication, performs smart differential scraping, filters out submitted/graded/overdue tasks, extracts content from multi-format attachments (PDF, OCR images, DOCX, XLSX, YouTube transcripts), generates high-grade academic drafts via OpenCode Go or Google Gemini, or delegates work to external agents (`opencode` + `tmux`), compiles publications into standardized academic PDFs with cover pages, and submits assignments directly to Moodle.
 
 ---
 
@@ -164,7 +164,7 @@ bookish --help
 ### Assignment Detail View
 | Key | Action | Description |
 |:---:|---|---|
-| <kbd>Y</kbd> / <kbd>Enter</kbd> | **Borrador IA (PDF)** | Opens prompt in Neovim, shows an animated “Generando borrador” popup while Gemini works, then opens the draft for editing and compiles it to PDF |
+| <kbd>Y</kbd> / <kbd>Enter</kbd> | **Borrador IA (PDF)** | Opens the prompt in Neovim, shows an animated “Generando borrador” popup while the selected AI provider works, then opens the draft for editing and compiles it to PDF |
 | <kbd>M</kbd> | **Editar .md existente** | Opens the existing Markdown draft in Neovim and regenerates the PDF with the converter, without calling the AI |
 | <kbd>P</kbd> | **Presentación PNG** | Renders institutional cover sheet as a standalone PNG |
 | <kbd>H</kbd> / <kbd>A</kbd> / <kbd>O</kbd> | **Agent Handoff** | Prepares context file in Neovim, copies to clipboard, splits tmux pane with OpenCode |
@@ -244,18 +244,19 @@ bookish/
 │   ├── paths.py                 # Stable draft/PDF/handoff paths per assignment
 │   ├── capabilities.py          # Optional dependency detection (tmux, opencode, OCR, clipboard)
 │   ├── logging_config.py        # Rotating file logger in data/logs/bookish.log
-│   ├── generator.py             # Prompt building and Gemini client with exponential backoff
+│   ├── generator.py             # Prompt building plus OpenCode Go/Gemini clients with retries
 │   ├── handoff.py               # Agent handoff file, clipboard and OpenCode/tmux workflow
 │   ├── actions.py               # Side effects used by the TUI screens
 │   ├── converter.py             # Markdown-to-PDF compiler, presentation PNG renderer
 │   ├── pipeline.py              # Startup, Moodle sync and calendar bootstrap
 │   └── tui/                     # Screen router, theme, widgets and screens
 │       ├── app.py               # App loop, navigation stack and error modal
+│       ├── brand.py             # Splash banner and compact pixel wordmark
 │       ├── theme.py             # Blue/black/gray OpenCode-inspired palette
 │       ├── widgets.py           # Panel, ListBox, ScrollableText, StatusBar, Header
 │       ├── calendar_logic.py    # Pure calendar/grouping helpers
 │       ├── suspend.py           # Safe curses suspend/resume around subprocesses
-│       └── screens/             # Calendar, detail, upload and completion screens
+│       └── screens/             # Calendar, detail, upload, loading and completion screens
 └── data/                        # Runtime data (gitignored)
     ├── assignments.json         # Scraped assignments cache
     ├── attachments/             # Downloaded assignment files

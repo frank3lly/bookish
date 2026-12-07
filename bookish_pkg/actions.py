@@ -1,8 +1,8 @@
 """
 Assignment actions used by the TUI screens.
 
-Keeping the side effects here (Gemini, Neovim, Playwright, Moodle) lets the
-screens stay focused on rendering and navigation.
+Keeping the side effects here (AI providers, Neovim, Playwright, Moodle) lets
+the screens stay focused on rendering and navigation.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import os
 import subprocess
 import tempfile
 
+from bookish_pkg.atomic_io import atomic_write_text
 from bookish_pkg.config import (
     ASSIGNMENTS_FILE,
     STUDENT_ENROLMENT,
@@ -100,7 +101,7 @@ def prepare_draft_prompt(context: dict, assignment) -> tuple[bool, str | None]:
 
 
 def generate_draft_markdown(assignment, custom_prompt: str | None = None) -> str:
-    """Run Gemini and write the Markdown draft. Intended for a worker thread.
+    """Run the configured AI provider and write the Markdown draft.
 
     This function deliberately does not touch the TUI or ``context`` so it can
     run while the loading screen animates.
@@ -118,6 +119,8 @@ def generate_draft_markdown(assignment, custom_prompt: str | None = None) -> str
         custom_prompt=custom_prompt,
         image_paths=_field(assignment, "attached_images", []),
     )
+    if not isinstance(draft_content, str) or not draft_content.strip():
+        raise RuntimeError("El proveedor de IA devolvió una respuesta vacía.")
 
     header = build_cover_page_html(
         course_code=_field(assignment, "course_code"),
@@ -133,8 +136,7 @@ def generate_draft_markdown(assignment, custom_prompt: str | None = None) -> str
 
     md_file = draft_path(assignment)
     os.makedirs(os.path.dirname(md_file), exist_ok=True)
-    with open(md_file, "w", encoding="utf-8") as handle:
-        handle.write(header + "\n\n" + draft_content)
+    atomic_write_text(md_file, header + "\n\n" + draft_content)
 
     assignment["md_file"] = md_file
     return md_file
@@ -199,34 +201,9 @@ def reopen_existing_draft(context: dict, assignment) -> bool:
     return True
 
 
-def generate_draft(context: dict, assignment) -> bool:
-    """Synchronous draft flow kept for compatibility outside the TUI."""
-    can_continue, custom_prompt = prepare_draft_prompt(context, assignment)
-    if not can_continue:
-        return False
-    if custom_prompt is None:
-        _status(context, "Edición del prompt cancelada.", "warning")
-        return False
-
-    _status(
-        context,
-        f"Generando borrador para '{_field(assignment, 'title', 'Sin Título')}'...",
-        "info",
-    )
-    try:
-        md_file = generate_draft_markdown(assignment, custom_prompt)
-    except Exception as exc:
-        _status(context, f"Error generando borrador: {exc}", "error")
-        log.exception("Draft generation failed")
-        return False
-
-    return finalize_draft(context, assignment, md_file)
-
-
 def render_presentation(context: dict, assignment) -> bool:
     from bookish_pkg.converter import render_presentation_png
 
-    title = _field(assignment, "title", "Sin Título")
     try:
         output = render_presentation_png(
             assignment,
@@ -300,7 +277,6 @@ def open_attachments(context: dict, assignment) -> None:
     from bookish_pkg.generator import (
         _extract_attachment_blocks,
         _has_attachments,
-        format_description_for_tui,
     )
 
     description = _field(assignment, "description")

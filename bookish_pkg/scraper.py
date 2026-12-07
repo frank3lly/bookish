@@ -15,8 +15,9 @@ from bookish_pkg.config import (
     UPLOAD_TIMEOUT, REQUEST_TIMEOUT, REQUEST_RETRIES, UI_TIMEOUT,
     SUBMISSION_RECHECK_SECONDS,
 )
+from bookish_pkg.atomic_io import atomic_write_bytes, atomic_write_text
 from bookish_pkg.models import CacheCorruptedError, stable_assignment_id
-from bookish_pkg.moodle_selectors import MOODLE_SELECTORS, find_all, find_first
+from bookish_pkg.moodle_selectors import find_first
 from bookish_pkg.paths import attachment_media_dir
 from bookish_pkg.serializers import load_assignments, save_assignments
 from bookish_pkg.utils import sanitize_filename, is_assignment_overdue
@@ -330,7 +331,7 @@ def get_youtube_transcript(video_id):
         fetched = api.fetch(video_id, languages=('es', 'es-419', 'es-ES', 'es-MX', 'en'))
         text_lines = [snippet.text.strip() for snippet in fetched if snippet.text.strip()]
         return "\n".join(text_lines).strip()
-    except (TranscriptsDisabled, NoTranscriptFound, VideoUnavailable, YouTubeRequestFailed) as e:
+    except (TranscriptsDisabled, NoTranscriptFound, VideoUnavailable, YouTubeRequestFailed):
         try:
             transcript_list = api.list(video_id)
             for t in transcript_list:
@@ -338,12 +339,12 @@ def get_youtube_transcript(video_id):
                 text_lines = [snippet.text.strip() for snippet in fetched if snippet.text.strip()]
                 if text_lines:
                     return "\n".join(text_lines).strip()
-        except (TranscriptsDisabled, NoTranscriptFound, VideoUnavailable, YouTubeRequestFailed) as e:
-            log.warning(f"Could not fetch transcript for YouTube video '{video_id}': {e}")
-        except Exception as e:
-            log.warning(f"Error while fetching fallback transcript for YouTube video '{video_id}': {e}")
-    except Exception as e:
-        log.warning(f"Could not fetch transcript for YouTube video '{video_id}': {e}")
+        except (TranscriptsDisabled, NoTranscriptFound, VideoUnavailable, YouTubeRequestFailed) as exc:
+            log.warning(f"Could not fetch transcript for YouTube video '{video_id}': {exc}")
+        except Exception as exc:
+            log.warning(f"Error while fetching fallback transcript for YouTube video '{video_id}': {exc}")
+    except Exception as exc:
+        log.warning(f"Could not fetch transcript for YouTube video '{video_id}': {exc}")
     return ""
 
 
@@ -405,6 +406,14 @@ def dismiss_overlays(page):
         '.cookie-notice button',
         '.cc-dismiss',
     ]
+
+    # One cheap count avoids ten locator round-trips on the common clean page.
+    try:
+        if page.locator(", ".join(dismiss_selectors)).count() == 0:
+            return
+    except PlaywrightError:
+        pass
+
     for selector in dismiss_selectors:
         try:
             btn = page.locator(selector)
@@ -430,6 +439,23 @@ def calendar_month_url(offset: int = 0, now: datetime.datetime | None = None) ->
         f"{BASE_URL}/calendar/view.php?view=month"
         f"&time={calendar_month_timestamp(offset, now)}"
     )
+
+
+def clean_calendar_event_name(name: str) -> str:
+    """Normalize Moodle calendar event labels for cache comparisons."""
+    cleaned = re.sub(
+        r'^(?:vencimiento de|apertura de|cierre de|tarea:?|due\s+date\s+for)\s+',
+        '',
+        name.strip(),
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r'\s+(?:is due|vence|due)\s*$',
+        '',
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned.strip()
 
 
 def event_date_from_link(link) -> datetime.date | None:
@@ -524,7 +550,7 @@ def login_and_save_session(username: str, password: str):
     Supports both Microsoft 365 OIDC Single Sign-On and Moodle native login.
     Dismisses any popups/modals before interacting with the login form.
     """
-    from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
+    from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
@@ -717,8 +743,10 @@ def get_assignment_details(page, assignment_url, fallback_title="Crea un titulo 
                     try:
                         res = page.context.request.get(href, timeout=REQUEST_TIMEOUT)
                         if res.status == 200:
-                            with open(attachment_file, "wb") as f:
-                                f.write(res.body())
+                            body = res.body()
+                            if not body:
+                                raise RuntimeError("empty attachment body")
+                            atomic_write_bytes(attachment_file, body)
                             downloaded = True
                             break
                         else:
@@ -743,8 +771,7 @@ def get_assignment_details(page, assignment_url, fallback_title="Crea un titulo 
                     extracted = extract_attachment_text(attachment_file)
                     if extracted:
                         try:
-                            with open(extracted_cache_file, "w", encoding="utf-8") as ef:
-                                ef.write(extracted)
+                            atomic_write_text(extracted_cache_file, extracted)
                         except Exception as e:
                             log.warning(f"No se pudo guardar caché de texto para '{clean_filename}': {e}")
 
@@ -878,7 +905,7 @@ def upload_assignment_submission(assignment_url: str, file_path: str) -> tuple[b
     """
     Uploads a generated submission file to a Moodle assignment.
     """
-    from playwright.sync_api import sync_playwright, Error as PlaywrightError
+    from playwright.sync_api import sync_playwright
 
     if not os.path.exists(STATE_FILE):
         return False, f"No se encontró archivo de sesión '{STATE_FILE}'. Inicia sesión primero."
@@ -1088,12 +1115,7 @@ def load_session_and_scrape(force_refresh: bool = False):
                         # If calendar title differs from cached title, teacher modified it
                         if cached_item and name:
                             cached_title = cached_item.get("title", "")
-                            clean_cal_name = re.sub(
-                                r'^(?:vencimiento de|apertura de|cierre de|tarea:?|due\s+date\s+for)\s+',
-                                '',
-                                name,
-                                flags=re.IGNORECASE
-                            ).strip()
+                            clean_cal_name = clean_calendar_event_name(name)
                             if clean_cal_name and clean_cal_name.lower() != cached_title.strip().lower():
                                 needs_scrape = True
 

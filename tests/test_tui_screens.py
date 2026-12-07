@@ -1,4 +1,3 @@
-import curses
 import time
 import unittest
 from datetime import date, datetime, time as daytime
@@ -291,6 +290,30 @@ class TestLoadingScreen(unittest.TestCase):
         )
         self.assertIn("Generando borrador", text)
         self.assertIn("0%", text)
+
+
+class TestUploadScreen(unittest.TestCase):
+    def test_upload_shows_loading_modal(self):
+        assignment = Assignment(url="u1", title="Primera")
+        stdscr = mock.MagicMock()
+        stdscr.getmaxyx.return_value = (24, 80)
+        app = App(stdscr, {"pending": [assignment]})
+        app.register("calendar", CalendarScreen)
+        app.register("upload", UploadScreen)
+        app.register("loading", LoadingScreen)
+        app.push("calendar")
+        screen = app.push("upload")
+
+        with mock.patch(
+            "bookish_pkg.tui.screens.upload_screen.has_pdf",
+            return_value=True,
+        ), mock.patch(
+            "bookish_pkg.tui.screens.upload_screen.upload",
+            return_value=True,
+        ):
+            screen.handle_input(10)
+
+        self.assertEqual(app.stack[-1].name, "loading")
 
 
 class TestCompletionScreen(unittest.TestCase):

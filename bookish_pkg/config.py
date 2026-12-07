@@ -6,7 +6,6 @@ from one place instead of recomputing them independently.
 """
 
 import os
-import logging
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -141,12 +140,3 @@ MOODLE_SESSION_STORAGE_JS = """() => {
 # ---------------------------------------------------------------------------
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 LOG_DATE_FORMAT = "%H:%M:%S"
-
-
-def setup_logging(level: int = logging.INFO) -> None:
-    """Configure root logger for Bookish."""
-    logging.basicConfig(
-        level=level,
-        format=LOG_FORMAT,
-        datefmt=LOG_DATE_FORMAT,
-    )

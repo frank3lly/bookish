@@ -3,7 +3,10 @@ import unittest
 from datetime import datetime
 
 from bookish_pkg.models import Assignment
-from bookish_pkg.scraper import calendar_month_timestamp
+from bookish_pkg.scraper import (
+    calendar_month_timestamp,
+    clean_calendar_event_name,
+)
 from bookish_pkg.tui.calendar_logic import (
     clamp_day,
     group_assignments_by_day,
@@ -52,6 +55,20 @@ class TestCalendarLogic(unittest.TestCase):
         self.assertEqual(clamp_day(2026, 2, 31), 28)
         self.assertEqual(clamp_day(2024, 2, 31), 29)
         self.assertEqual(clamp_day(2026, 11, 0), 1)
+
+    def test_calendar_event_names_are_normalized(self):
+        self.assertEqual(
+            clean_calendar_event_name("Vencimiento de Practica #13"),
+            "Practica #13",
+        )
+        self.assertEqual(
+            clean_calendar_event_name("Determinar compuerta is due"),
+            "Determinar compuerta",
+        )
+        self.assertEqual(
+            clean_calendar_event_name("Comparador vence"),
+            "Comparador",
+        )
 
     def test_calendar_month_timestamp_handles_year_rollover(self):
         now = datetime(2026, 11, 15)

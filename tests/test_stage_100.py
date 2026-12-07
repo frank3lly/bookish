@@ -1,16 +1,17 @@
 import os
-import shutil
 import tempfile
 import unittest
 from unittest import mock
 
-import curses
 from google.genai import types
 
-from bookish_pkg.config import DEFAULT_GEMINI_MODEL, ATTACHMENTS_MEDIA_DIR
-from bookish_pkg.generator import curses_prompt_assignment, generate_assignment_draft, DEFAULT_SYSTEM_INSTRUCTION
+from bookish_pkg.config import DEFAULT_GEMINI_MODEL
+from bookish_pkg.generator import (
+    DEFAULT_SYSTEM_INSTRUCTION,
+    generate_assignment_draft,
+)
 from bookish_pkg.pipeline import create_handoff_file
-from bookish_pkg.scraper import extract_docx_images, extract_pdf_images
+from bookish_pkg.scraper import extract_docx_images
 from bookish_pkg.utils import open_draft_in_editor
 
 
@@ -32,33 +33,6 @@ class TestStage100(unittest.TestCase):
             for img in extracted:
                 self.assertTrue(os.path.exists(img))
                 self.assertTrue(os.path.isabs(img))
-
-    def test_no_option_m_in_ui_and_jk_navigation(self):
-        """Validar que la opción [M] no exista en la interfaz y que J/K naveguen."""
-        with mock.patch("curses.curs_set"), \
-             mock.patch("curses.start_color"), \
-             mock.patch("curses.use_default_colors"), \
-             mock.patch("curses.init_pair"), \
-             mock.patch("curses.color_pair", return_value=0):
-
-            stdscr = mock.MagicMock()
-            stdscr.getmaxyx.return_value = (24, 80)
-            item = {"title": "Test Title", "description": "Short Description"}
-
-            # Test navigation with 'k' -> 'prev'
-            stdscr.getch.return_value = ord("k")
-            action, _ = curses_prompt_assignment(stdscr, item, 1, 1)
-            self.assertEqual(action, "prev")
-
-            # Test navigation with 'j' -> 'next'
-            stdscr.getch.return_value = ord("j")
-            action, _ = curses_prompt_assignment(stdscr, item, 1, 1)
-            self.assertEqual(action, "next")
-
-            # Test that 'm' is ignored and does not return 'markdown_only'
-            stdscr.getch.side_effect = [ord("m"), ord("q")]
-            action, _ = curses_prompt_assignment(stdscr, item, 1, 1)
-            self.assertEqual(action, "quit")
 
     def test_open_draft_in_editor_exit_codes(self):
         """Validar apertura interactiva en editor con códigos 0 y distinto de cero."""

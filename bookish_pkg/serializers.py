@@ -54,7 +54,8 @@ def load_assignments(path: str) -> list[Assignment]:
             log.warning(str(last_error))
             continue
 
-        assignments: list[Assignment] = []
+        assignments_by_url: dict[str, Assignment] = {}
+        order: list[str] = []
         for index, item in enumerate(raw):
             if not isinstance(item, dict):
                 log.warning("Skipping non-dict assignment at index %s", index)
@@ -63,10 +64,20 @@ def load_assignments(path: str) -> list[Assignment]:
                 log.warning("Skipping assignment without url/title at index %s", index)
                 continue
             try:
-                assignments.append(Assignment.from_dict(item))
+                assignment = Assignment.from_dict(item)
             except Exception as exc:  # pragma: no cover - defensive
                 log.warning("Skipping malformed assignment at index %s: %s", index, exc)
-        return assignments
+                continue
+
+            existing = assignments_by_url.get(assignment.url)
+            if existing is None:
+                order.append(assignment.url)
+                assignments_by_url[assignment.url] = assignment
+            elif assignment.scraped_at >= existing.scraped_at:
+                # Duplicate URLs in old caches: keep the newest entry.
+                assignments_by_url[assignment.url] = assignment
+
+        return [assignments_by_url[url] for url in order]
 
     raise CacheCorruptedError(
         f"The assignments cache '{path}' is corrupted or unreadable. "
@@ -79,7 +90,8 @@ def assignment_to_dict(assignment: Assignment | dict) -> dict:
     """Return a JSON-serializable dictionary for an assignment."""
     if isinstance(assignment, Assignment):
         return assignment.to_dict()
-    return dict(assignment)
+    # Normalize legacy dicts so runtime-only datetime objects never reach JSON.
+    return Assignment.from_dict(assignment).to_dict()
 
 
 def save_assignments(path: str, assignments: Iterable[Assignment | dict]) -> None:

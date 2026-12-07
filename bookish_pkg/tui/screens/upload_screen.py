@@ -39,9 +39,10 @@ class UploadScreen(Screen):
             course = assignment_course(assignment)
             course_text = f"[{course}] " if course else ""
             title = assignment_title(assignment)
-            badge = "PDF listo" if has_pdf(assignment) else "Sin PDF"
+            pdf_ready = has_pdf(assignment)
+            badge = "PDF listo" if pdf_ready else "Sin PDF"
             lines.append(f"{course_text}{title}   · {badge}")
-            styles.append("success" if has_pdf(assignment) else "muted")
+            styles.append("success" if pdf_ready else "muted")
         return lines, styles
 
     def render(self, stdscr, theme) -> None:
@@ -156,10 +157,21 @@ class UploadScreen(Screen):
                 "warning",
             )
             return
-        if upload(self.context, assignment):
-            self._refresh_items()
-            if not self.items:
-                self.app.pop()
+        self.app.push(
+            "loading",
+            title="Subiendo entrega",
+            message=f"Subiendo '{assignment_title(assignment)}' a Moodle...",
+            task=lambda: upload(self.context, assignment),
+            on_finished=self._finish_upload_selected,
+        )
+
+    def _finish_upload_selected(self, result, error) -> None:
+        if error is not None:
+            self.app.set_status(f"Error subiendo entrega: {error}", "error")
+            return
+        self._refresh_items()
+        if result and not self.items:
+            self.app.pop()
 
     def _upload_all(self) -> None:
         ready = [item for item in self.items if has_pdf(item)]
@@ -167,13 +179,26 @@ class UploadScreen(Screen):
             self.app.set_status("No hay tareas con PDF generado.", "warning")
             return
         total = len(ready)
-        for index, assignment in enumerate(ready, start=1):
-            self.app.set_status(
-                f"Subiendo {index}/{total}: {assignment_title(assignment)}...",
-                "info",
-            )
-            upload(self.context, assignment)
-        self.app.set_status("Subida por lote completada.", "success")
+        self.app.push(
+            "loading",
+            title="Subiendo entregas",
+            message=f"Subiendo {total} entrega(s) a Moodle...",
+            task=lambda: [upload(self.context, item) for item in ready],
+            on_finished=self._finish_upload_all,
+        )
+
+    def _finish_upload_all(self, result, error) -> None:
+        if error is not None:
+            self.app.set_status(f"Error en subida por lote: {error}", "error")
+            self._refresh_items()
+            return
+        results = list(result or [])
+        successes = sum(1 for uploaded in results if uploaded)
+        category = "success" if successes == len(results) else "warning"
+        self.app.set_status(
+            f"Subida por lote: {successes}/{len(results)} completadas.",
+            category,
+        )
         self._refresh_items()
         if not self.items:
             self.app.pop()

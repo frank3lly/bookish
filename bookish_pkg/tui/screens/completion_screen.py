@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import curses
 import os
 
 from bookish_pkg.paths import find_assignment_pdf

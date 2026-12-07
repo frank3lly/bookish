@@ -35,6 +35,28 @@ class TestSerializers(unittest.TestCase):
     def test_missing_file_returns_empty_list(self):
         self.assertEqual(load_assignments(self.path), [])
 
+    def test_duplicate_urls_keep_newest_entry(self):
+        with open(self.path, "w", encoding="utf-8") as handle:
+            json.dump(
+                [
+                    {
+                        "url": "https://moodle.example/1",
+                        "title": "Vieja",
+                        "scraped_at": 1,
+                    },
+                    {
+                        "url": "https://moodle.example/1",
+                        "title": "Nueva",
+                        "scraped_at": 2,
+                    },
+                ],
+                handle,
+            )
+
+        loaded = load_assignments(self.path)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0].title, "Nueva")
+
     def test_save_and_reload_preserves_data(self):
         original = [
             Assignment(
