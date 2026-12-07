@@ -85,9 +85,14 @@ def prepare_draft_prompt(context: dict, assignment) -> tuple[bool, str | None]:
     Returns ``(can_continue, custom_prompt)``. ``custom_prompt`` is ``None``
     when the user aborted the editor.
     """
+    from bookish_pkg.config import AI_PROVIDER, OPENCODE_API_KEY
     from bookish_pkg.generator import open_prompt_editor
 
-    if not os.environ.get("GEMINI_API_KEY"):
+    if AI_PROVIDER == "opencode":
+        if not OPENCODE_API_KEY:
+            _status(context, "OPENCODE_API_KEY no está configurada.", "error")
+            return False, None
+    elif not os.environ.get("GEMINI_API_KEY"):
         _status(context, "GEMINI_API_KEY no está configurada.", "error")
         return False, None
 
@@ -100,14 +105,10 @@ def generate_draft_markdown(assignment, custom_prompt: str | None = None) -> str
     This function deliberately does not touch the TUI or ``context`` so it can
     run while the loading screen animates.
     """
-    from bookish_pkg.generator import generate_assignment_draft
-
-    import google.genai as genai
+    from bookish_pkg.generator import generate_assignment_draft_auto
 
     title = _field(assignment, "title", "Sin Título")
-    client = genai.Client()
-    draft_content = generate_assignment_draft(
-        client,
+    draft_content = generate_assignment_draft_auto(
         title=title,
         description=_field(assignment, "description"),
         course_code=_field(assignment, "course_code"),

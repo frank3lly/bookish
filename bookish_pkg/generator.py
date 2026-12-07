@@ -156,50 +156,263 @@ def open_prompt_editor(stdscr, item):
 open_external_editor = lambda stdscr, title: open_prompt_editor(stdscr, {"title": title})
 
 
-def generate_assignment_draft(client, title, description, course_code, course_name, due_date, additional_info="", custom_prompt=None, image_paths: list[str] = None):
-    from google import genai
+SUPPORTED_IMAGE_MIME_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
+
+
+def _image_mime_type(path: str) -> str | None:
+    return SUPPORTED_IMAGE_MIME_TYPES.get(os.path.splitext(path)[1].lower())
+
+
+def build_generation_request(
+    title,
+    description,
+    course_code,
+    course_name,
+    due_date,
+    additional_info="",
+    custom_prompt=None,
+):
+    """Return the ``(system_instruction, prompt)`` pair for any provider."""
+    if custom_prompt:
+        return parse_prompt_buffer(custom_prompt)
+
+    course_display = f"{course_code} {course_name}".strip() or "Unknown Course"
+    prompt = (
+        f"Desarrolla el entregable universitario basándote exactamente en las instrucciones de la asignación. "
+        f"Para cada punto o pregunta solicitada en las instrucciones de Moodle, no te limites a una definición simple; "
+        f"desarrolla explicaciones amplias de al menos 2 o 3 párrafos completos por punto, analizando sus fundamentos, "
+        f"ejemplos de aplicación práctica y consideraciones técnicas. El objetivo es producir un reporte formal.\n\n"
+        f"Contexto del Entregable:\n"
+        f"- Asignatura: {course_display}\n"
+        f"- Fecha de Vencimiento: {due_date}\n\n"
+        f"Título: {title}\n\n"
+        f"Instrucciones de Moodle:\n{description}"
+    )
+    if additional_info:
+        prompt += (
+            "\n\nInstrucciones/Detalles Adicionales del Estudiante (CRÍTICO):\n"
+            f"{additional_info}"
+        )
+    return DEFAULT_SYSTEM_INSTRUCTION, prompt
+
+
+def _read_existing_images(image_paths: list[str] | None) -> list[tuple[str, bytes]]:
+    images: list[tuple[str, bytes]] = []
+    for img_path in image_paths or []:
+        if not (img_path and os.path.exists(img_path) and os.path.isfile(img_path)):
+            continue
+        mime_type = _image_mime_type(img_path)
+        if mime_type is None:
+            log.warning(
+                "Skipping unsupported image format for AI request: %s",
+                img_path,
+            )
+            continue
+        try:
+            with open(img_path, "rb") as img_f:
+                img_bytes = img_f.read()
+            if img_bytes:
+                images.append((mime_type, img_bytes))
+        except Exception as img_err:
+            log.warning(
+                "Error reading image '%s' for multimodal prompt: %s",
+                img_path,
+                img_err,
+            )
+    return images
+
+
+def build_opencode_messages(
+    title,
+    description,
+    course_code,
+    course_name,
+    due_date,
+    additional_info="",
+    custom_prompt=None,
+    image_paths: list[str] | None = None,
+) -> list[dict]:
+    """Build OpenAI-compatible messages for OpenCode Go."""
+    import base64
+
+    system_instruction, prompt = build_generation_request(
+        title,
+        description,
+        course_code,
+        course_name,
+        due_date,
+        additional_info=additional_info,
+        custom_prompt=custom_prompt,
+    )
+
+    parts: list[dict] = [{"type": "text", "text": prompt}]
+    for mime_type, img_bytes in _read_existing_images(image_paths):
+        encoded = base64.b64encode(img_bytes).decode("ascii")
+        parts.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime_type};base64,{encoded}"},
+            }
+        )
+
+    return [
+        {"role": "system", "content": system_instruction},
+        {"role": "user", "content": parts},
+    ]
+
+
+def generate_assignment_draft_opencode(
+    title,
+    description,
+    course_code,
+    course_name,
+    due_date,
+    additional_info="",
+    custom_prompt=None,
+    image_paths: list[str] | None = None,
+    model: str | None = None,
+) -> str:
+    """Generate a draft through the OpenCode Go OpenAI-compatible API."""
+    import hashlib
+
+    import httpx
+
+    from bookish_pkg.config import (
+        AI_TIMEOUT,
+        OPENCODE_API_BASE,
+        OPENCODE_API_KEY,
+        OPENCODE_MODEL,
+    )
+
+    if not OPENCODE_API_KEY:
+        raise RuntimeError(
+            "OPENCODE_API_KEY no está configurada para el proveedor OpenCode Go."
+        )
+
+    messages = build_opencode_messages(
+        title,
+        description,
+        course_code,
+        course_name,
+        due_date,
+        additional_info=additional_info,
+        custom_prompt=custom_prompt,
+        image_paths=image_paths,
+    )
+    session_id = "ses_bookish_" + hashlib.sha1(
+        f"{title}|{due_date}".encode("utf-8")
+    ).hexdigest()[:24]
+
+    payload = {
+        "model": model or OPENCODE_MODEL,
+        "messages": messages,
+        "temperature": 0.7,
+    }
+    headers = {
+        "Authorization": f"Bearer {OPENCODE_API_KEY}",
+        "Content-Type": "application/json",
+        "User-Agent": "bookish/2.0",
+        "x-opencode-session": session_id,
+    }
+    url = f"{OPENCODE_API_BASE}/chat/completions"
+
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            response = httpx.post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=AI_TIMEOUT,
+            )
+        except httpx.HTTPError as exc:
+            if attempt < max_retries - 1:
+                delay = 2 * (2 ** attempt)
+                log.warning(
+                    "OpenCode Go network error (%s). Retrying in %ss...",
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            raise RuntimeError(
+                f"No se pudo conectar con OpenCode Go: {exc}"
+            ) from exc
+
+        if response.status_code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+            delay = 2 * (2 ** attempt)
+            log.warning(
+                "OpenCode Go responded %s. Retrying in %ss...",
+                response.status_code,
+                delay,
+            )
+            time.sleep(delay)
+            continue
+
+        if response.status_code >= 400:
+            body = response.text[:500]
+            raise RuntimeError(
+                f"OpenCode Go HTTP {response.status_code}: {body}"
+            )
+
+        data = response.json()
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"OpenCode Go returned no choices: {data}")
+        content = choices[0].get("message", {}).get("content", "")
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        if not content:
+            raise RuntimeError(
+                "OpenCode Go returned an empty response."
+            )
+        return content.strip()
+
+    raise RuntimeError("OpenCode Go failed after retries.")
+
+
+def generate_assignment_draft(
+    client,
+    title,
+    description,
+    course_code,
+    course_name,
+    due_date,
+    additional_info="",
+    custom_prompt=None,
+    image_paths: list[str] = None,
+):
     from google.genai import types
 
-    if custom_prompt:
-        system_instruction, prompt = parse_prompt_buffer(custom_prompt)
-    else:
-        system_instruction = DEFAULT_SYSTEM_INSTRUCTION
-        course_display = f"{course_code} {course_name}".strip() or "Unknown Course"
-        prompt = (
-            f"Desarrolla el entregable universitario basándote exactamente en las instrucciones de la asignación. "
-            f"Para cada punto o pregunta solicitada en las instrucciones de Moodle, no te limites a una definición simple; "
-            f"desarrolla explicaciones amplias de al menos 2 o 3 párrafos completos por punto, analizando sus fundamentos, "
-            f"ejemplos de aplicación práctica y consideraciones técnicas. El objetivo es producir un reporte formal.\n\n"
-            f"Contexto del Entregable:\n"
-            f"- Asignatura: {course_display}\n"
-            f"- Fecha de Vencimiento: {due_date}\n\n"
-            f"Título: {title}\n\n"
-            f"Instrucciones de Moodle:\n{description}"
-        )
-        if additional_info:
-            prompt += f"\n\nInstrucciones/Detalles Adicionales del Estudiante (CRÍTICO):\n{additional_info}"
+    system_instruction, prompt = build_generation_request(
+        title,
+        description,
+        course_code,
+        course_name,
+        due_date,
+        additional_info=additional_info,
+        custom_prompt=custom_prompt,
+    )
 
     contents = [prompt]
-    if image_paths:
-        for img_path in image_paths:
-            if img_path and os.path.exists(img_path) and os.path.isfile(img_path):
-                ext = os.path.splitext(img_path)[1].lower()
-                mime_map = {
-                    ".png": "image/png",
-                    ".jpg": "image/jpeg",
-                    ".jpeg": "image/jpeg",
-                    ".webp": "image/webp",
-                    ".gif": "image/gif",
-                }
-                mime_type = mime_map.get(ext, "image/png")
-                try:
-                    with open(img_path, "rb") as img_f:
-                        img_bytes = img_f.read()
-                    if img_bytes:
-                        part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
-                        contents.append(part)
-                except Exception as img_err:
-                    log.warning(f"Error reading image '{img_path}' for multimodal prompt: {img_err}")
+    for mime_type, img_bytes in _read_existing_images(image_paths):
+        try:
+            contents.append(
+                types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
+            )
+        except Exception as img_err:
+            log.warning("Error creating Gemini image part: %s", img_err)
 
     max_retries = 3
     base_delay = 2
@@ -223,6 +436,75 @@ def generate_assignment_draft(client, title, description, course_code, course_na
                 time.sleep(delay)
             else:
                 raise e
+
+
+def generate_assignment_draft_auto(
+    title,
+    description,
+    course_code,
+    course_name,
+    due_date,
+    additional_info="",
+    custom_prompt=None,
+    image_paths: list[str] | None = None,
+) -> str:
+    """Generate a draft using the provider selected in config."""
+    from bookish_pkg.config import (
+        AI_PROVIDER,
+        MULTIMODAL_PROVIDER,
+        OPENCODE_MULTIMODAL_MODEL,
+    )
+
+    images = [
+        path
+        for path in (image_paths or [])
+        if path and os.path.isfile(path)
+    ]
+    use_gemini_for_images = (
+        bool(images)
+        and MULTIMODAL_PROVIDER == "gemini"
+        and bool(os.environ.get("GEMINI_API_KEY"))
+    )
+
+    if AI_PROVIDER == "opencode" and not use_gemini_for_images:
+        model = OPENCODE_MULTIMODAL_MODEL if images else None
+        if images:
+            log.info(
+                "Assignment has %s image(s); using OpenCode multimodal model %s.",
+                len(images),
+                model,
+            )
+        return generate_assignment_draft_opencode(
+            title,
+            description,
+            course_code,
+            course_name,
+            due_date,
+            additional_info=additional_info,
+            custom_prompt=custom_prompt,
+            image_paths=images,
+            model=model,
+        )
+
+    if use_gemini_for_images:
+        log.info(
+            "Assignment has %s image(s); routing to Gemini for multimodal analysis.",
+            len(images),
+        )
+
+    import google.genai as genai
+
+    return generate_assignment_draft(
+        genai.Client(),
+        title,
+        description,
+        course_code,
+        course_name,
+        due_date,
+        additional_info=additional_info,
+        custom_prompt=custom_prompt,
+        image_paths=images,
+    )
 
 
 def wrap_text(text, width):

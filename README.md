@@ -40,6 +40,11 @@
 - **Customizable AI Academic Persona**:
   - Pre-fills a Neovim buffer with system instructions and prompt rules before AI generation.
   - Enforces university-level software engineering student persona: natural cadence, no generic AI clichés (*"en resumen"*, *"cabe destacar"*), continuous narrative flow without unnecessary bullet points, and deep technical exposition.
+- **Gemini or OpenCode Go**:
+  - Set `BOOKISH_AI_PROVIDER=opencode` to use an OpenCode Go/Zen key through its OpenAI-compatible API.
+  - Text drafts use `deepseek-v4.1-flash`; assignments with diagrams use the multimodal `mimo-v2.6-flash` model by default.
+  - Gemini remains available with `BOOKISH_MULTIMODAL_PROVIDER=gemini` and `GEMINI_API_KEY`.
+  - Supported inline image formats are `png`, `jpeg`, `webp`, `gif` and `bmp`; vector `.emf`/`.wmf` files are skipped with a log warning instead of failing the whole draft.
 - **Agent Handoff Mode (`[H]`)**:
   - Designed for complex programming tasks.
   - Opens the task handoff specification in Neovim.
@@ -99,7 +104,14 @@ Bookish automatically reads configuration from `.env` in the repository root or 
 |---|---|---|
 | `BOOKISH_USERNAME` | Moodle username / ID for automatic authentication | *(None)* |
 | `BOOKISH_PASS` | Moodle password for automatic authentication | *(None)* |
-| `GEMINI_API_KEY` | Google Gemini API key for draft generation | *(None)* |
+| `GEMINI_API_KEY` | Google Gemini API key (fallback / optional multimodal provider) | *(None)* |
+| `BOOKISH_AI_PROVIDER` | Draft provider: `gemini` or `opencode` | `gemini` |
+| `OPENCODE_API_KEY` | OpenCode Go / Zen API key | *(None)* |
+| `BOOKISH_OPENCODE_MODEL` | OpenCode model for text drafts | `deepseek-v4.1-flash` |
+| `BOOKISH_OPENCODE_MULTIMODAL_MODEL` | OpenCode model for assignments with images | `mimo-v2.6-flash` |
+| `BOOKISH_OPENCODE_BASE_URL` | OpenCode OpenAI-compatible base URL | `https://opencode.ai/zen/go/v1` |
+| `BOOKISH_MULTIMODAL_PROVIDER` | Provider for image-bearing assignments (`opencode` or `gemini`) | `opencode` |
+| `BOOKISH_AI_TIMEOUT` | AI request timeout in seconds | `180` |
 | `BOOKISH_STUDENT_NAME` | Student full name for cover page | `Estudiante Universitario` |
 | `BOOKISH_STUDENT_ENROLMENT` | Student enrolment ID / matrícula | `2024-0000` |
 | `BOOKISH_OUTPUT_DIR` | Output folder for PDFs and PNGs | `/mnt/c/Users/<user>/Downloads/bookish` or `~/Downloads/bookish` |

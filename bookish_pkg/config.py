@@ -93,9 +93,36 @@ STUDENT_NAME = os.environ.get("BOOKISH_STUDENT_NAME", "Estudiante")
 STUDENT_ENROLMENT = os.environ.get("BOOKISH_STUDENT_ENROLMENT", "2024-0000")
 
 # ---------------------------------------------------------------------------
-# Gemini AI Configuration
+# AI provider configuration
 # ---------------------------------------------------------------------------
+# "gemini" (default) or "opencode" for OpenCode Go / Zen.
+AI_PROVIDER = os.environ.get("BOOKISH_AI_PROVIDER", "gemini").strip().lower()
+# Provider used when an assignment carries diagrams/images.
+MULTIMODAL_PROVIDER = os.environ.get(
+    "BOOKISH_MULTIMODAL_PROVIDER",
+    "opencode",
+).strip().lower()
+
 DEFAULT_GEMINI_MODEL = os.environ.get("BOOKISH_GEMINI_MODEL", "gemini-2.5-flash")
+
+OPENCODE_API_KEY = (
+    os.environ.get("OPENCODE_API_KEY")
+    or os.environ.get("BOOKISH_OPENCODE_API_KEY")
+    or ""
+)
+OPENCODE_API_BASE = os.environ.get(
+    "BOOKISH_OPENCODE_BASE_URL",
+    "https://opencode.ai/zen/go/v1",
+).rstrip("/")
+OPENCODE_MODEL = os.environ.get(
+    "BOOKISH_OPENCODE_MODEL",
+    "deepseek-v4.1-flash",
+)
+OPENCODE_MULTIMODAL_MODEL = os.environ.get(
+    "BOOKISH_OPENCODE_MULTIMODAL_MODEL",
+    "mimo-v2.6-flash",
+)
+AI_TIMEOUT = int(os.environ.get("BOOKISH_AI_TIMEOUT", "180"))
 
 # ---------------------------------------------------------------------------
 # Moodle overlay suppression JS (reused by login and scraper)

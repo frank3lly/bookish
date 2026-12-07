@@ -24,6 +24,7 @@ dependencies = [
     "youtube-transcript-api~=1.0",
     "markdown~=3.5",
     "python-dateutil~=2.9",
+    "httpx~=0.28",
 ]
 
 [project.scripts]
